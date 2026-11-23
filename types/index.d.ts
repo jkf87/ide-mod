@@ -180,10 +180,16 @@ declare module 'claude-code' {
       tick: number
       /** 입력창 위 띠 맨 아래 핸드오프 줄(대화 기록 주소 + 복사)을 그릴지 (/ide addr on|off) */
       isHandoffLineOn: boolean
+      /** 핸드오프 화면: false면 주소만, true면 보낼 세션 목록·핸드오프 글까지 (m으로 바꾼다) */
+      isHandoffDetail: boolean
+      /** 내가 일을 맡긴 워커 트리 (bin/workers.mjs tree 의 views[0]); 워커가 없으면 rows가 비어 있다 */
+      workerTree: { rows: { prefix: string; mark: string; rest: string; state: string; pane_id: string; tab_id: string; name: string; agent?: string }[]; counts: { total: number; busy: number; ask: number; done: number } }
+      /** 입력창 위 띠에 워커 트리를 그릴지 (/panes tree on|off) */
+      isWorkerTreeOn: boolean
 
       // ── 허더 세션 (/panes) ──
       /** 받은 패인 목록과 그때 범위(all이면 모든 탭), 받은 시각, 못 받은 이유 */
-      panes: { list: HerdrPane[]; isAll: boolean; at: number; error?: string; isLoading?: boolean }
+      panes: { list: HerdrPane[]; isAll: boolean; at: number; error?: string; isLoading?: boolean; bossOf?: Record<string, string> }
       /** 닫으려고 고른 패인 ID들 */
       panesPicked: string[]
       /** [고른 것 닫기]를 한 번 누른 시각 (5초 안에 한 번 더 누르면 닫는다); null이면 아님 */

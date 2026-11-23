@@ -1,7 +1,7 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { answerGist, drawsLinks, pathsIn, donePaneIds, isRevealHref, middleCut, tildePath, baseName, isInside, isWinPath, joinPath, openCommands, parentOf, alertLines, herdrNameOf, herdrSendTargets, workerSummary, workerBundleLines, workerReason, takesWorkerTurn, workerFileName, type WorkerRec, fileHref, linkifyPaths, pathOfHref, backgroundTaskId, endedTaskIds, parseEstimate, blockStarts, cacheHitOf, cacheNote, shouldKeepWarm, parseAgyHistory, parseCodexPrompts, captionFor, dotGauge, fitLine, lineGroups, normLayout, type GaugeKind, fit, handoffNote, isMachineText, parseAgyUsage, parseClaudeUsage, parseCodexLimits, parsePeers, parseSysStat, personText, pickPeer, requestsAsText, shortTokens, styleGate, tokPerSecOf, untilReset } from '../hooks/register'
+import { answerGist, drawsLinks, pathsIn, donePaneIds, isRevealHref, middleCut, tildePath, baseName, isInside, isWinPath, joinPath, openCommands, parentOf, alertLines, herdrNameOf, herdrSendTargets, workerSummary, workerBundleLines, workerReason, takesWorkerTurn, workerFileName, sentWorkerRec, bossOfFrom, paneTreeOrder, workerTreeFrom, type WorkerRec, fileHref, linkifyPaths, pathOfHref, backgroundTaskId, endedTaskIds, parseEstimate, blockStarts, cacheHitOf, cacheNote, shouldKeepWarm, parseAgyHistory, parseCodexPrompts, captionFor, dotGauge, fitLine, lineGroups, normLayout, type GaugeKind, fit, handoffNote, isMachineText, parseAgyUsage, parseClaudeUsage, parseCodexLimits, parsePeers, parseSysStat, personText, pickPeer, requestsAsText, shortTokens, styleGate, tokPerSecOf, untilReset } from '../hooks/register'
 import { artifactUrlOf, gitInfoFrom, gitNotes, handoffFromText, handoffPage, receivePrompt, redactSecrets, savedPathOf, shareDoc, webUrlOf } from '../hooks/share'
 
 // ── 가짜 작업 폴더 (테스트 엔진은 상대 경로를 플러그인 폴더 기준으로 풀어서 절대 경로만 쓴다) ──
@@ -516,10 +516,22 @@ describe('핸드오프', () => {
     await $.command.run(typed('ide', ''))
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: props(140) })
     expect(textOf(await ui.findAll({ type: 'Text' }))).toContain('세션 test-ses')
+    // 누르면 주소만 보이고 그 자리에서 복사된다. 세션 목록·핸드오프 글은 m(더 보기)을 눌러야 나온다
+    const ADDR = `/home/me/projects/${ROOT.replace(/[^a-zA-Z0-9]/g, '-')}/test-session.jsonl`
     await ui.press({ key: 'board-handoff' })
+    const simple = textOf(await ui.findAll({ type: 'Text' }))
+    expect(simple).toContain(ADDR)
+    expect(world.copied.at(-1)).toBe(ADDR)
+    expect(simple).toContain('핸드오프 주소')
+    expect(simple).not.toContain('이 세션: 모드에 대해')
+    expect(simple).not.toContain('[핸드오프]')
+    expect(await ui.find({ key: 'peer:ed478e' })).toBeUndefined()
+    await ui.press({ key: 'handoff-note' })
+    expect(world.copied.at(-1)).toContain('[핸드오프]')
+    await ui.press({ key: 'handoff-more' })
     const text = textOf(await ui.findAll({ type: 'Text' }))
     expect(text).toContain('이 세션: 모드에 대해')
-    expect(text).toContain(`대화 기록: /home/me/projects/${ROOT.replace(/[^a-zA-Z0-9]/g, '-')}/test-session.jsonl`)
+    expect(text).toContain(`대화 기록: ${ADDR}`)
     expect((await ui.find({ key: 'peer:ed478e' }))?.props.label).toContain('목차작성 · 작업 중')
     await ui.press({ key: 'peer:a33860' })
     expect(world.sent[0].to).toBe('화목난로 자동 보충 기능 [a33860]')
@@ -529,6 +541,16 @@ describe('핸드오프', () => {
     await ui.press({ key: 'handoff-id' })
     expect(world.copied.at(-1)).toBe('test-session')
     await ui.unmount()
+  })
+
+  test('/handoff 는 주소 한 줄부터, /handoff note 는 핸드오프 글 전체', async ($, on) => {
+    fakeWorld(on)
+    const ADDR = `/home/me/projects/${ROOT.replace(/[^a-zA-Z0-9]/g, '-')}/test-session.jsonl`
+    const short = (await $.command.run(typed('handoff', ''))) as { text?: string }
+    expect(String(short.text).split('\n')[0]).toBe(ADDR)
+    expect(String(short.text)).not.toContain('[핸드오프]')
+    const full = (await $.command.run(typed('handoff', 'note'))) as { text?: string }
+    expect(String(full.text)).toContain('[핸드오프] Claude Code 세션을 이어받아 주세요.')
   })
 
   test('/handoff 세션 이름 메모 로 바로 보낸다', async ($, on) => {
@@ -902,10 +924,12 @@ describe('도트 게이지', () => {
 describe('세션 시작 때 열기', () => {
   test('/ide auto off|on으로 자동 열기를 바꾸고 저장한다', async ($, on) => {
     const world = fakeWorld(on)
-    expect(JSON.stringify(await $.command.run(typed('ide', 'auto')))).toContain('자동 열기: 켜짐')
+    // 기본은 꺼짐: 워커로 도는 세션까지 창이 뜨지 않게
+    expect(JSON.stringify(await $.command.run(typed('ide', 'auto')))).toContain('자동 열기: 꺼짐')
+    expect(JSON.stringify(await $.command.run(typed('ide', 'auto on')))).toContain('자동 열기: 켜짐')
+    expect(world.store.get('autoOpen')).toBe(true)
     expect(JSON.stringify(await $.command.run(typed('ide', 'auto off')))).toContain('자동 열기: 꺼짐')
     expect(world.store.get('autoOpen')).toBe(false)
-    expect(JSON.stringify(await $.command.run(typed('ide', 'auto on')))).toContain('자동 열기: 켜짐')
   })
 })
 
@@ -1595,6 +1619,14 @@ describe('작업반장·워커 알림', () => {
     expect(herdrSendTargets('herdr pane send-text w1:pB "일해" && herdr pane send-keys w1:pB Enter')).toEqual(['w1:pB'])
     expect(herdrSendTargets('"$HERDR_BIN_PATH" pane run 33 "npm test"; /opt/bin/herdr pane send-text w2:p4 hi')).toEqual(['33', 'w2:p4'])
     expect(herdrSendTargets('herdr pane read w1:pB && herdr pane send-text "$ID" hi')).toEqual([])
+    // 명령 자리에 있는 것만: 보내는 글·echo·--command 인자·here-document 속 예시는 아니다
+    expect(herdrSendTargets(`printf '%s' 'herdr pane send-text w9:p99 example'`)).toEqual([])
+    expect(herdrSendTargets(`node bin/workers.mjs sent --command 'herdr pane send-text w6:p1 "hi"'`)).toEqual([])
+    expect(herdrSendTargets('herdr pane send-text w1:pB "예: herdr pane run w1:pZ ls" # herdr pane run w1:pY x')).toEqual(['w1:pB'])
+    expect(herdrSendTargets("cat > TASK.md <<'E'\nherdr pane send-text w1:pZ 일해\nE\nherdr pane run w1:pC 'cat TASK.md'")).toEqual(['w1:pC'])
+    // 같은 명령 안에서 글자 그대로 넣은 변수는 푼다 (명령 치환으로 받은 값은 모른다)
+    expect(herdrSendTargets('P=w1:pB; for i in 1 2; do herdr pane send-text $P hi; done; env X=1 ${HERDR_BIN_PATH} pane run "${P}" ls')).toEqual(['w1:pB'])
+    expect(herdrSendTargets('T=$(herdr pane split w1:pA); herdr pane run $T codex')).toEqual([])
     expect(workerFileName('w1:pB')).toBe('w1_pB.json')
     const rec: WorkerRec = { pane: 'w1:pB', boss: 'w1:pA', bossName: '작업반장', sentAt: 1_000, state: 'sent' }
     expect(takesWorkerTurn(rec, 'w1:pB', 30_000)).toBe(true)
@@ -1649,6 +1681,75 @@ describe('작업반장·워커 알림', () => {
     expect(got.played).toEqual(['sounds/ask.wav', 'sounds/done.wav'])
     expect(got.banners.at(-1)).toEqual({ title: '모드에 대해 · 워커 2개 끝났어요', text: '번역: 1장 번역했어요. · 검수: 오탈자 3개 고쳤어요.' })
     expect(got.spoken.at(-1)).toBe('모드에 대해. 워커 2개 끝났어요')
+  })
+
+  test('워커 트리: 보낸 관계가 시작된 때를 지키고, 목록을 작업반장 → 워커 순서로 세운다', () => {
+    const first = sentWorkerRec(undefined, 'w1:pB', 'w1:pA', '작업반장', 1_000)
+    expect(first).toEqual({ pane: 'w1:pB', boss: 'w1:pA', bossName: '작업반장', sentAt: 1_000, since: 1_000, state: 'sent' })
+    // 일하는 중에 덧붙여 보낸 글: 상태는 그대로, 보낸 시각만 새로, 시작된 때는 처음 그대로
+    expect(sentWorkerRec({ ...first, state: 'busy', takenAt: 2_000 }, 'w1:pB', 'w1:pA', '작업반장', 9_000)).toMatchObject({ state: 'busy', sentAt: 9_000, since: 1_000, takenAt: 2_000 })
+    expect(sentWorkerRec({ ...first, state: 'done' }, 'w1:pB', 'w1:pA', '작업반장', 9_000)).toMatchObject({ state: 'sent', since: 1_000 })
+    // 작업반장이 바뀌면 새 관계
+    expect(sentWorkerRec(first, 'w1:pB', 'w1:pZ', '다른 반장', 9_000)).toMatchObject({ boss: 'w1:pZ', since: 9_000 })
+    const TREE = JSON.stringify({ trees: [{ pane_id: 'w1:pA', children: [{ pane_id: 'w1:pB', children: [{ pane_id: 'w1:pD', children: [] }] }, { pane_id: 'w2:p9', children: [] }] }], views: [{ pane_id: 'w1:pA', counts: { total: 3, busy: 1, ask: 0, done: 1 }, rows: [{ prefix: '├─ ', mark: '●', rest: 'w1:pB · codex · 번역 · 일하는 중 3분', state: 'busy', pane_id: 'w1:pB', tab_id: 'w1:t1', name: '번역' }] }] })
+    expect(bossOfFrom(TREE)).toEqual({ 'w1:pB': 'w1:pA', 'w1:pD': 'w1:pB', 'w2:p9': 'w1:pA' })
+    expect(bossOfFrom('허더가 답하지 않았어요')).toEqual({})
+    expect(workerTreeFrom(TREE).counts.total).toBe(3)
+    expect(workerTreeFrom('{}').rows).toEqual([])
+    const pane = (pane_id: string, tab_id = 'w1:t1') => ({ pane_id, tab_id, name: pane_id, agent: 'claude', status: 'idle', cwd: '/work', self: false, lastAsk: '', lastAnswer: '' })
+    const rows = paneTreeOrder([pane('w1:pD'), pane('w1:pC'), pane('w1:pB'), pane('w1:pA'), pane('w2:p9', 'w2:t1')], bossOfFrom(TREE))
+    // 같은 탭의 워커는 작업반장 아래로 모이고, 다른 탭의 워커는 제자리에서 작업반장만 적는다
+    expect(rows.map(r => `${r.prefix}${r.pane.pane_id}`)).toEqual(['w1:pC', 'w1:pA', '└─ w1:pB', '   └─ w1:pD', 'w2:p9'])
+    expect(rows.find(r => r.pane.pane_id === 'w1:pA')?.workers).toBe(1)
+    expect(rows.find(r => r.pane.pane_id === 'w2:p9')?.boss).toBe('w1:pA')
+  })
+
+  test('작업반장: 일을 넘기면 입력창 위 띠에 워커 트리가 뜨고, 줄을 누르면 그 패인으로 간다 (/panes tree off로 끈다)', async ($, on) => {
+    const world = fakeWorld(on)
+    world.herdrPane = 'w1:pA'
+    world.listing = IDLE_LISTING
+    mock.clock(on)
+    const goes: string[] = []
+    const treeCalls: string[] = []
+    world.extraRuns = argv => {
+      if (argv[1] === 'agent' && argv[2] === 'focus') { goes.push(argv[3] ?? ''); return '{}' }
+      if (!String(argv[1]).endsWith('workers.mjs')) return undefined
+      treeCalls.push(argv.slice(2).join(' '))
+      if (!argv.includes('--json')) return '◆ w1:pA 모드에 대해 (claude) · 워커 2 · 일하는 중 1'
+      return JSON.stringify({ trees: [], views: [{ pane_id: 'w1:pA', counts: { total: 2, busy: 1, ask: 0, done: 1 }, rows: [
+        { prefix: '├─ ', mark: '●', rest: 'w1:pB · codex · 번역 · 일하는 중 방금', state: 'busy', pane_id: 'w1:pB', tab_id: 'w1:t1', name: '번역' },
+        { prefix: '└─ ', mark: '✓', rest: 'w1:pC · agy · 검수 · 끝남: 오탈자 3개 고쳤어요', state: 'done', pane_id: 'w1:pC', tab_id: 'w1:t1', name: '검수' },
+      ] }] })
+    }
+    await ask($, '워커 둘에게 나눠 맡겨', 't1')
+    const band = await $.ui.mount({ ...BAND, surface: 'terminal', props: { ...bandProps, isCollapsed: false } })
+    expect(textOf(await band.findAll({ type: 'Text' }))).not.toContain('작업반장(나)')
+    await $.tool.call({ tool: 'Bash', command: 'herdr pane send-text w1:pB "1장 번역해" && herdr pane run w1:pC "검수해"' } as never)
+    expect(treeCalls).toEqual(['tree --root w1:pA --json'])
+    expect(JSON.parse(world.written.get(`${WDIR}/w1_pB.json`) ?? '{}')).toMatchObject({ boss: 'w1:pA', state: 'sent', since: expect.any(Number) })
+    const text = textOf(await band.findAll({ type: 'Text' }))
+    expect(text).toContain('작업반장(나)')
+    expect(text).toContain('워커 2 · 일하는 중 1 · 끝남 1')
+    expect((await band.find({ key: 'worker-go:w1:pC' }))?.props.label).toContain('끝남: 오탈자 3개 고쳤어요')
+    await band.press({ key: 'worker-go:w1:pB' })
+    expect(goes).toEqual(['w1:pB'])
+    expect(JSON.stringify(await $.command.run(typed('panes', 'tree')))).toContain('워커 2 · 일하는 중 1')
+    expect(JSON.stringify(await $.command.run(typed('panes', 'tree off')))).toContain('워커 트리(내가 일을 맡긴 패인들): 꺼짐')
+    expect(world.store.get('workerTree')).toBe(false)
+    expect(textOf(await band.findAll({ type: 'Text' }))).not.toContain('작업반장(나)')
+    await band.unmount()
+  })
+
+  test('워커가 작업반장에게 되돌려 보내는 글은 보고다: 작업반장을 내 워커로 적지 않는다', async ($, on) => {
+    const world = fakeWorld(on)
+    world.herdrPane = 'w1:pB'
+    world.listing = IDLE_LISTING
+    const clock = mock.clock(on)
+    world.written.set(`${WDIR}/w1_pB.json`, JSON.stringify({ pane: 'w1:pB', boss: 'w1:pA', bossName: '작업반장', sentAt: clock.now(), state: 'sent' } satisfies WorkerRec))
+    await ask($, '1장 번역해', 't1')
+    await $.tool.call({ tool: 'Bash', command: 'herdr pane send-text w1:pA "다 했어요" && herdr pane send-text w1:pC "검수해 줘"' } as never)
+    expect(world.written.has(`${WDIR}/w1_pA.json`)).toBe(false)
+    expect(JSON.parse(world.written.get(`${WDIR}/w1_pC.json`) ?? '{}')).toMatchObject({ boss: 'w1:pB', state: 'sent' })
   })
 
   test('워커: 작업반장이 넘긴 일은 울지 않고 끝남을 적는다, 사람이 직접 친 요청은 평소처럼 운다', async ($, on) => {

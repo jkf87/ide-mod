@@ -2,20 +2,23 @@
 // agy(Antigravity CLI) 상태줄: ide-mod 띠와 같은 도트 게이지 한 줄.
 //   agy 안에서:  /statusline node ~/ide-mod/bin/agy-statusline.mjs
 //
-// agy가 stdin으로 주는 JSON(model·context_window·quota·terminal_width)을 읽고,
+// agy가 stdin으로 주는 JSON(session_id·model·context_window·quota·terminal_width)을 읽고,
 // Claude·Codex 한도는 ide-mod가 남긴 ~/.cache/ide-mod/limits.json에서 읽는다.
 // 거꾸로 agy가 준 Antigravity 한도는 ~/.cache/ide-mod/agy-usage.tsv에 남겨서
 // ide-mod가 agy를 따로 띄우지 않고 쓰게 한다 (agy /usage 출력과 같은 모양).
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { handoff as resolveHandoff } from '../agy/session.mjs'
+import { statusChanged, workerSummary } from '../agy/bridge.mjs'
 
 const CACHE = path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'ide-mod')
 const LIMITS_MAX_AGE_MS = 30 * 60_000
 
 let input = {}
 try {
-  input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}')
+  const parsed = JSON.parse(fs.readFileSync(0, 'utf8') || '{}')
+  if (parsed && typeof parsed === 'object') input = parsed
 } catch {
   // 형식이 바뀌어도 상태줄은 비우지 않는다
 }
@@ -102,6 +105,30 @@ const pctColor = pct => (pct >= 90 ? fg([255, 95, 95]) : pct >= 70 ? fg([255, 17
 
 // 화면 폭 계산 (한글은 두 칸)
 const width = s => [...s].reduce((n, ch) => n + ((ch.codePointAt(0) ?? 0) >= 0x1100 && !/[⠀-⣿│·]/.test(ch) ? 2 : 1), 0)
+const terminalRoom = Math.max(1, (parseInt(input.terminal_width, 10) || 120) - 2)
+const address = resolveHandoff(input)
+function addressLine(info) {
+  if (!info) return ''
+  const id = info.session_id
+  const options = [`핸드오프 ${info.address}`, info.address]
+  if (info.path) {
+    const leaf = path.basename(info.path)
+    if (!leaf.includes(id)) options.push(`…/${id}/…/${leaf}`)
+  }
+  options.push(`…${id}`, id)
+  // ID 한 개보다 좁은 패인에서는 agy의 오른쪽 잘림을 피해 다음 줄에 이어 쓴다.
+  return options.find(s => width(s) <= terminalRoom) || id.match(new RegExp(`.{1,${Math.min(id.length, terminalRoom)}}`, 'g')).join('\n')
+}
+const handoff = addressLine(address)
+let workers = ''
+try {
+  statusChanged(input)
+  workers = workerSummary()
+} catch { /* 기록을 읽지 못해도 대화 주소는 보여 준다. */ }
+const details = [workers, handoff].filter(Boolean)
+const joiner = ` ${DIM}│${RESET} `
+const compact = details.join(' │ ')
+const separate = compact.includes('\n') || width(compact) > terminalRoom
 const itemText = it => `${it.pct}%${it.note ?? ''}`
 const keep = groups.map(g => g.items.map(() => true))
 const total = () =>
@@ -109,7 +136,7 @@ const total = () =>
     (n, g, gi) => n + (gi === 0 ? 0 : 3) + width(g.name) + (g.tail ? 1 + width(g.tail) : 0) + g.items.reduce((m, it, ii) => m + 1 + width(it.label) + 1 + (keep[gi][ii] ? CELLS + 1 : 0) + width(itemText(it)), 0),
     0,
   )
-const room = Math.max(20, (Number(input.terminal_width) || 120) - 2)
+const room = separate ? 0 : Math.max(0, terminalRoom - (compact ? width(compact) + 3 : 0))
 for (let gi = groups.length - 1; gi >= 1 && total() > room; gi--) for (let ii = groups[gi].items.length - 1; ii >= 0 && total() > room; ii--) keep[gi][ii] = false
 // 그래도 넘치면 오른쪽 묶음부터 통째로 뺀다
 while (groups.length > 1 && total() > room) {
@@ -124,4 +151,8 @@ const line = groups
     return [name, ...items, ...(g.tail ? [`${fg([255, 175, 95])}${g.tail}${RESET}`] : [])].join(' ')
   })
   .join(` ${DIM}│${RESET} `)
-process.stdout.write(line + '\n')
+const parts = []
+if (!compact || total() <= room) parts.push(line)
+if (workers) parts.push(workers)
+if (handoff) parts.push(`${fg([138, 180, 248])}${handoff}${RESET}`)
+process.stdout.write(parts.join(separate ? '\n' : joiner) + '\n')

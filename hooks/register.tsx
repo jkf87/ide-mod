@@ -11,7 +11,7 @@ const tickAtom = atom({ plugin: 'ide-mod', key: 'tick' } as const, 0)
 
 // 재로드되면 처음부터 다시 세는 값들: 화면이 읽는 값은 전부 $.state에 둔다
 let timersStarted = false
-let autoOpenDefault = true
+let autoOpenDefault = false
 let isAutoOpenPending = false
 /** IDE 창이 마지막으로 그려진 시각: 창이 열려 있을 때만 시스템 줄을 읽는다 */
 let lastDrawnAt = 0
@@ -39,6 +39,7 @@ function startTimers($: EngineInterface) {
   $.clock.every(30_000, () => void keepCacheWarm($).catch(() => undefined))
   $.clock.every(SYS_EVERY_MS, () => void refreshSys($).catch(() => undefined))
   $.clock.every(30_000, () => void refreshLimits($).catch(() => undefined))
+  $.clock.every(WORKER_EVERY_MS, () => void refreshWorkerTree($).catch(() => undefined))
   // 메인이 일하는 동안 "예상 N분 · M분째"와 자막의 걸린 시간을 다시 그린다
   $.clock.every(5_000, () => void (isMainBusy ? update($, tickAtom, n => n + 1) : Promise.resolve()).catch(() => undefined))
 }
@@ -250,7 +251,7 @@ async function drawBoard($: EngineInterface, e: RenderInput<'Pane'>, withSys = t
     <Box key="board-header" {...barRow(e.surface)}>
       {sessionId !== '' && <Text dimColor wrap="truncate-end">세션 {sessionId.slice(0, 8)}</Text>}
       {estBadge !== undefined && <Text key="estimate" color={estBadge.color} wrap="truncate-end">{estBadge.text}</Text>}
-      <Button key="board-handoff" plain hotkey="i" label="핸드오프" onPress={() => void openHandoff($)} />
+      <Button key="board-handoff" plain hotkey="i" label="핸드오프" onPress={() => void openHandoff($, e.surface)} />
       <Button key="board-alert" plain hotkey="d" label={ALERT_LABEL[alert]} onPress={() => void cycleAlert($)} />
     </Box>
   )
@@ -834,11 +835,14 @@ async function drawExplorer($: EngineInterface, e: RenderInput<'Pane'>, width: n
   const isRequests = leftMode === 'requests'
   const isHandoff = leftMode === 'handoff'
   const isFiles = leftMode === 'files'
-  const peers = isHandoff ? await read($, peersAtom) : []
   const handoff = isHandoff ? await currentHandoff($).catch(() => undefined) : undefined
   const sent = isHandoff ? await read($, handoffSentAtom) : null
   // 핸드오프 화면 오른쪽: 이 PC의 다른 세션에게(local) 또는 다른 사람에게(share)
   const isShare = isHandoff && (await read($, handoffViewAtom)) === 'share'
+  // 핸드오프를 누르면 주소만 보인다. 세션 고르기·핸드오프 글·다른 사람에게는 m(더 보기)을 눌러야 나온다
+  const isHandoffDetail = isHandoff && (isShare || (await read($, handoffDetailAtom)))
+  const isHandoffSimple = isHandoff && !isHandoffDetail
+  const peers = isHandoffDetail ? await read($, peersAtom) : []
   const share = isShare ? await read($, shareAtom) : undefined
   // 요청 기록 모드: 기본은 이번 세션 요청 전부를 오른쪽에 이어서 보여 주고, 왼쪽에서 고르면 그 요청 하나만 펼친다
   const requestView = await read($, requestViewAtom)
@@ -851,7 +855,7 @@ async function drawExplorer($: EngineInterface, e: RenderInput<'Pane'>, width: n
   const folderTarget = pickedDir !== '' ? pickedDir : active !== '' ? parentOf(active) : root
 
   const isWide = width >= SPLIT_MIN_COLUMNS
-  const showTree = isWide ? !isTreeHidden || rightKey === '' : !(isTreeHidden && rightKey !== '')
+  const showTree = isHandoffSimple ? false : isWide ? !isTreeHidden || rightKey === '' : !(isTreeHidden && rightKey !== '')
   const showFile = isWide ? true : !showTree
   const treeWidth = showTree && showFile ? clamp(Math.round(width * 0.3), 24, 44) : width
   const fileWidth = showTree && showFile ? width - treeWidth - 1 : width
@@ -861,7 +865,7 @@ async function drawExplorer($: EngineInterface, e: RenderInput<'Pane'>, width: n
   layout.leftMode = leftMode
 
   // ── 툴바 ──
-  const toolbar = (
+  const fullToolbar = (
     <Box key="ide-toolbar" {...barRow(e.surface)}>
       {/* 허더 세션·바깥 앱으로 여는 버튼은 맨 앞: 툴바 뒤쪽은 좁은 창에서 잘린다 */}
       {isHerdr && <Button key="panes" plain hotkey="s" label="허더 세션" onPress={() => void togglePanes($)} />}
@@ -947,7 +951,8 @@ async function drawExplorer($: EngineInterface, e: RenderInput<'Pane'>, width: n
       )}
       {isRequests && !isAllRequests && selected !== undefined && <Button key="request-copy" plain hotkey="c" label="복사" onPress={() => void $.ui.copy({ text: selected.text, surface: e.surface })} />}
       {isAllRequests && <Button key="request-copy-all" plain hotkey="c" label="전부 복사" onPress={() => void $.ui.copy({ text: requestsAsText(history), surface: e.surface })} />}
-      {isHandoff && (
+      {isHandoffDetail && !isShare && <Button key="handoff-more" plain hotkey="m" label="주소만 보기" onPress={() => void toggleHandoffDetail($)} />}
+      {isHandoffDetail && (
         <Button
           key="handoff-view"
           plain
@@ -977,10 +982,10 @@ async function drawExplorer($: EngineInterface, e: RenderInput<'Pane'>, width: n
           onPress={() => void $.ui.copy({ text: share.url !== undefined && share.phase === 'published' ? share.url : (share.doc?.note ?? ''), surface: e.surface })}
         />
       )}
-      {isHandoff && !isShare && handoff !== undefined && (
+      {isHandoffDetail && !isShare && handoff !== undefined && (
         <Button key="handoff-copy" plain hotkey="c" label="핸드오프 글 복사" onPress={() => void $.ui.copy({ text: handoff.text, surface: e.surface })} />
       )}
-      {isHandoff && !isShare && handoff !== undefined && <Button key="handoff-id" plain hotkey="y" label="세션 ID 복사" onPress={() => void $.ui.copy({ text: handoff.info.id, surface: e.surface })} />}
+      {isHandoffDetail && !isShare && handoff !== undefined && <Button key="handoff-id" plain hotkey="y" label="세션 ID 복사" onPress={() => void $.ui.copy({ text: handoff.info.id, surface: e.surface })} />}
       {isHandoff && !isShare && handoff !== undefined && (
         <Button
           key="handoff-resume"
@@ -999,6 +1004,31 @@ async function drawExplorer($: EngineInterface, e: RenderInput<'Pane'>, width: n
     </Box>
   )
 
+  // 핸드오프 주소 화면: 주소에 쓰는 단추만 (나머지는 m 더 보기 뒤에)
+  const toolbar = !isHandoffSimple ? fullToolbar : (
+    <Box key="ide-toolbar" {...barRow(e.surface)}>
+      {handoff?.info.transcript !== undefined && (
+        <Button key="handoff-addr" plain hotkey="c" label="주소 복사" onPress={() => {
+          void $.ui.copy({ text: handoff.info.transcript ?? '', surface: e.surface })
+          isHandoffCopied = true
+          $.ui.toast('대화 기록 주소를 복사했어요')
+          void update($, revAtom, n => n + 1)
+        }} />
+      )}
+      {handoff !== undefined && (
+        <Button key="handoff-note" plain hotkey="y" label="핸드오프 글 복사" onPress={() => {
+          void $.ui.copy({ text: handoff.text, surface: e.surface })
+          $.ui.toast('핸드오프 글을 복사했어요')
+        }} />
+      )}
+      {handoff !== undefined && (
+        <Button key="handoff-resume" plain hotkey="e" label="이어서 열기 명령 복사" onPress={() => void $.ui.copy({ text: `cd ${shellQuote(handoff.info.root)} && claude --resume ${handoff.info.id} --fork-session`, surface: e.surface })} />
+      )}
+      <Button key="handoff-more" plain hotkey="m" label="더 보기" onPress={() => void toggleHandoffDetail($)} />
+      <Button key="left-mode" plain hotkey="q" label="파일 트리" onPress={() => void update($, leftModeAtom, () => 'files')} />
+    </Box>
+  )
+
   // ── 트리 / 요청 기록 ──
   let treeColumn: RenderElement | false = false
   if (showTree && isShare && share !== undefined) {
@@ -1012,7 +1042,7 @@ async function drawExplorer($: EngineInterface, e: RenderInput<'Pane'>, width: n
         ))}
       </Box>
     )
-  } else if (showTree && isHandoff) {
+  } else if (showTree && isHandoffDetail) {
     const self = await read($, selfNameAtom)
     treeColumn = (
       <Box key="ide-peers" flexDirection="column" width={treeWidth} height={mainRows} overflow="hidden">
@@ -1160,6 +1190,20 @@ async function drawExplorer($: EngineInterface, e: RenderInput<'Pane'>, width: n
               </Text>
             ))}
           </Box>
+        </Box>
+      )
+    } else if (isHandoffSimple) {
+      layout.fileMaxOffset = 0
+      const addr = handoff?.info.transcript
+      fileColumn = (
+        <Box key="ide-file" flexDirection="column" width={fileWidth} height={mainRows} overflow="hidden">
+          <Text bold wrap="truncate-end">핸드오프 주소 <Text dimColor>· 이 세션 대화 기록{addr === undefined ? '' : isHandoffCopied ? ' · 복사했어요' : ' · c로 복사'}</Text></Text>
+          {addr !== undefined
+            ? <Text key="handoff-address" bold color="success">{addr}</Text>
+            : <Text key="handoff-address" color="warning">대화 기록 파일을 아직 못 찾았어요. 첫 답이 끝나면 생겨요.{handoff !== undefined ? ` 세션 ID ${handoff.info.id}` : ''}</Text>}
+          <Text> </Text>
+          <Text dimColor>다른 세션에 이 주소를 붙여 넣고 「이 기록 읽고 이어 줘」라고 하면 돼요. 세션 고르기·다른 사람에게는 m.</Text>
+          {handoff !== undefined && <Text dimColor>이어서 열기: cd {shellQuote(handoff.info.root)} && claude --resume {handoff.info.id} --fork-session</Text>}
         </Box>
       )
     } else if (isHandoff) {
@@ -1643,11 +1687,30 @@ async function loadPeers($: EngineInterface) {
   return peers
 }
 
-/** 탐색기 왼쪽 칸을 핸드오프 화면으로 바꾸고 다른 세션 목록을 새로 받는다 */
-async function openHandoff($: EngineInterface) {
+/** 핸드오프를 누르면 주소만 보인다(false). m으로 세션 고르기·핸드오프 글·다른 사람에게를 편다(true) */
+const handoffDetailAtom = atom({ plugin: 'ide-mod', key: 'isHandoffDetail' } as const, false)
+/** 주소 화면을 연 뒤로 주소를 복사했는가 (머리 줄의 "복사했어요") */
+let isHandoffCopied = false
+
+/** 탐색기를 핸드오프 화면으로 바꾼다: 대화 기록 주소만 크게 보이고, 누른 그 자리에서 주소를 복사한다 */
+async function openHandoff($: EngineInterface, surface?: RenderInput<'Pane'>['surface']) {
   await update($, leftModeAtom, m => (m === 'handoff' ? 'files' : 'handoff'))
   await update($, treeHiddenAtom, () => false)
-  if ((await read($, leftModeAtom)) === 'handoff') await loadPeers($).catch(() => undefined)
+  if ((await read($, leftModeAtom)) !== 'handoff') return
+  await update($, handoffDetailAtom, () => false)
+  await update($, handoffViewAtom, () => 'local')
+  isHandoffCopied = false
+  const transcript = (await sessionInfo($).catch(() => undefined))?.transcript
+  if (transcript === undefined) return
+  await Promise.resolve($.ui.copy({ text: transcript, ...(surface != null ? { surface } : {}) })).catch(() => undefined)
+  isHandoffCopied = true
+  $.ui.toast('대화 기록 주소를 복사했어요')
+}
+
+/** m: 주소만 ↔ 자세히(보낼 세션 목록 + 핸드오프 글). 자세히를 펼 때만 다른 세션 목록을 받는다 */
+async function toggleHandoffDetail($: EngineInterface) {
+  const isDetail = await update($, handoffDetailAtom, v => !v)
+  if (isDetail) await loadPeers($).catch(() => undefined)
 }
 
 async function currentHandoff($: EngineInterface, memo = '') {
@@ -2280,7 +2343,7 @@ const limitsLayoutAtom = atom({ plugin: 'ide-mod', key: 'limitsLayout' } as cons
 const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage'
 const CLAUDE_EVERY_MS = 60_000
 const SLOW_EVERY_MS = 5 * 60_000
-// agy는 bin/agy-usage.sh로만 부른다: 결과를 모든 세션이 15분 동안 나눠 쓰고, 토큰 갱신 주소의 DNS가 안 풀리면 띄우지 않는다
+// agy는 띄우지 않는다(비대화형 agy -p는 계정이 막힐 우려): bin/agy-usage.sh가 대화형 agy의 상태줄이 남긴 값만 읽는다
 // (세션마다 5분마다 agy를 띄우면 갱신이 실패할 때마다 대화형 로그인이 떠서 인증 코드를 물었다)
 const AGY_MAX_AGE_S = 900
 let lastBandAt = 0
@@ -3047,22 +3110,116 @@ async function cycleAlert($: EngineInterface) {
 //     그 패인에 사람이 직접 친 요청은 워커 일이 아니다 (보통 알림 그대로)
 // 3)의 소식은 ~/.claude/ide-mod/workers/<패인>.json 으로 주고받는다: 작업반장이 보낸 시각을 적고, 워커가 맡음·끝남·확인 대기를 적는다
 type WorkerState = 'sent' | 'busy' | 'done' | 'ask'
-export type WorkerRec = { pane: string; boss: string; bossName: string; sentAt: number; state: WorkerState; takenAt?: number; name?: string; gist?: string; doneAt?: number; askAt?: number; durationMs?: number }
+export type WorkerRec = { pane: string; boss: string; bossName: string; sentAt: number; since?: number; state: WorkerState; takenAt?: number; name?: string; gist?: string; doneAt?: number; askAt?: number; durationMs?: number }
 /** 보낸 글을 워커 턴으로 맡을 수 있는 시간 (그 뒤에 시작한 턴은 사람이 친 것으로 본다) */
 const WORKER_CLAIM_MS = 120_000
 /** 이보다 오래된 워커 기록은 없는 것으로 본다 (끝남을 놓친 워커가 작업반장 알림을 영영 막지 않게) */
 const WORKER_TTL_MS = 6 * 60 * 60_000
 const WORKER_EVERY_MS = 5_000
 
-/** 셸 명령에서 일을 넘긴 허더 패인 ID: `herdr pane send-text <id> …`, `herdr pane run <id> …` (변수로 적은 ID는 모른다) */
+/** 셸 명령을 단순 명령들로 나눈다: 따옴표 안의 글과 here-document 본문은 명령으로 보지 않는다 */
+function shellCommands(source: string): string[][] {
+  // here-document 본문은 글이지 명령이 아니다
+  const text = source.replace(/<<-?[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1([^\n]*)\n[\s\S]*?(?:\n[ \t]*\2(?=\n|$)|$)/g, '$3\n')
+  const cmds: string[][] = []
+  let words: string[] = []
+  let cur = ''
+  let has = false
+  const endWord = () => {
+    if (has) words.push(cur)
+    cur = ''
+    has = false
+  }
+  const endCmd = () => {
+    endWord()
+    if (words.length > 0) cmds.push(words)
+    words = []
+  }
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === "'") {
+      const end = text.indexOf("'", i + 1)
+      const stop = end < 0 ? text.length : end
+      cur += text.slice(i + 1, stop)
+      has = true
+      i = stop
+    } else if (ch === '"') {
+      let j = i + 1
+      for (; j < text.length && text[j] !== '"'; j++) {
+        if (text[j] === '\\' && j + 1 < text.length) j++
+        cur += text[j]
+      }
+      has = true
+      i = j
+    } else if (ch === '\\' && i + 1 < text.length) {
+      if (text[i + 1] !== '\n') {
+        cur += text[i + 1]
+        has = true
+      }
+      i++
+    } else if (ch === '#' && !has) {
+      while (i < text.length && text[i] !== '\n') i++
+      endCmd()
+    } else if (ch === '$' && text[i + 1] === '(') {
+      endCmd()
+      i++
+    } else if (ch === '$' && text[i + 1] === '{') {
+      const end = text.indexOf('}', i)
+      const stop = end < 0 ? text.length - 1 : end
+      cur += text.slice(i, stop + 1)
+      has = true
+      i = stop
+    } else if (ch === ';' || ch === '&' || ch === '|' || ch === '\n' || ch === '(' || ch === ')' || ch === '`') endCmd()
+    else if (ch === ' ' || ch === '\t' || ch === '\r') endWord()
+    else {
+      cur += ch
+      has = true
+    }
+  }
+  endCmd()
+  return cmds
+}
+
+const SHELL_PREFIX_WORDS = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until', 'time', 'command', 'exec', 'env', 'nohup', '!', '{'])
+const SHELL_ASSIGN = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/
+
+/**
+ * 셸 명령에서 일을 넘긴 허더 패인 ID: `herdr pane send-text <id> …`, `herdr pane run <id> …`.
+ * 명령 자리에 있는 것만 본다 (보내는 글·echo·--command 인자 속에 적힌 예시는 아니다).
+ * 같은 명령 안에서 `P=w1:p2; herdr pane run $P …` 처럼 글자 그대로 넣은 변수는 풀고, 그 밖의 변수는 모른다
+ */
 export function herdrSendTargets(command: string): string[] {
   const ids: string[] = []
-  const re = /(?:^|[\s;&|(`'"])(?:\S*\/)?(?:herdr|\$\{?HERDR_BIN_PATH\}?)["']?\s+pane\s+(?:send-text|run)\s+(?:--?[a-z-]+\s+)*["']?([^\s"';&|)]+)/g
-  for (const m of command.matchAll(re)) {
-    const id = m[1] ?? ''
-    if (id !== '' && !id.startsWith('$') && !id.startsWith('-') && !ids.includes(id)) ids.push(id)
+  const vars = new Map<string, string>()
+  for (const words of shellCommands(command)) {
+    let i = 0
+    while (i < words.length && (SHELL_ASSIGN.test(words[i] ?? '') || SHELL_PREFIX_WORDS.has(words[i] ?? ''))) i++
+    if (i === words.length) {
+      for (const w of words) {
+        const m = SHELL_ASSIGN.exec(w)
+        if (m !== null) vars.set(m[1] ?? '', m[2] ?? '')
+      }
+      continue
+    }
+    const prog = words[i] ?? ''
+    if (!/(?:^|\/)herdr$/.test(prog) && !/^\$\{?HERDR_BIN_PATH\}?$/.test(prog)) continue
+    if (words[i + 1] !== 'pane' || (words[i + 2] !== 'send-text' && words[i + 2] !== 'run')) continue
+    let j = i + 3
+    while (j < words.length && (words[j] ?? '').startsWith('-')) j++
+    const raw = words[j] ?? ''
+    const ref = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(raw)
+    const id = ref === null ? raw : (vars.get(ref[1] ?? '') ?? '')
+    if (id !== '' && !id.includes('$') && !ids.includes(id)) ids.push(id)
   }
   return ids
+}
+
+/** 새로 보낸 기록. 일하는 중에 덧붙여 보낸 글이면 '일하는 중'을 지키고 보낸 시각만 새로 적는다. since는 이 관계가 시작된 때(트리에서 누가 작업반장인지 가린다) */
+export function sentWorkerRec(old: WorkerRec | undefined, pane: string, boss: string, bossName: string, now: number): WorkerRec {
+  const isSame = old !== undefined && old.boss === boss && now - old.sentAt < WORKER_TTL_MS
+  const since = isSame ? (old.since ?? old.sentAt) : now
+  if (isSame && (old.state === 'busy' || old.state === 'ask')) return { ...old, bossName, sentAt: now, since }
+  return { pane, boss, bossName, sentAt: now, since, state: 'sent' }
 }
 
 export const workerFileName = (pane: string) => `${pane.replace(/[^A-Za-z0-9_-]/g, '_')}.json`
@@ -3155,16 +3312,19 @@ async function noteWorkerSends($: EngineInterface, command: string) {
   if (boss === '' || dir === undefined) return
   const now = await nowOf($)
   const bossName = await alertWhere($).catch(() => '')
+  const mine = await readWorker($, dir, boss)
+  let isSent = false
   for (const raw of targets) {
     const pane = await canonicalPane($, raw)
     if (pane === boss) continue
-    const old = await readWorker($, dir, pane)
-    // 일하는 중에 덧붙여 보낸 글이면 '일하는 중'을 지키고, 다음 턴이 맡을 수 있게 보낸 시각만 새로 적는다
-    const keepBusy = old !== undefined && old.boss === boss && (old.state === 'busy' || old.state === 'ask') && now - old.sentAt < WORKER_TTL_MS
-    const rec: WorkerRec = keepBusy ? { ...old, bossName, sentAt: now } : { pane, boss, bossName, sentAt: now, state: 'sent' }
-    await writeWorker($, dir, rec).catch(() => undefined)
+    // 내 작업반장에게 되돌려 보내는 글은 보고다: 작업반장을 내 워커로 적지 않는다
+    if (mine !== undefined && mine.boss === pane && now - mine.sentAt < WORKER_TTL_MS) continue
+    await writeWorker($, dir, sentWorkerRec(await readWorker($, dir, pane), pane, boss, bossName, now)).catch(() => undefined)
+    isSent = true
   }
+  if (!isSent) return
   startWorkerWatch($)
+  await refreshWorkerTree($, true).catch(() => undefined)
 }
 
 function startWorkerWatch($: EngineInterface) {
@@ -3225,6 +3385,91 @@ async function checkWorkers($: EngineInterface) {
   const lines = workerBundleLines('done', where, s.done)
   notifyKo($, lines.title, lines.body)
   if (mode === 'voice') speakKo($, lines.spoken)
+}
+
+// ── 워커 트리: 내가 작업반장이면 입력창 위 띠에 워커들을 트리로 (bin/workers.mjs tree 가 허더 패인 상태와 합쳐 준다) ──
+export type WorkerTreeRow = { prefix: string; mark: string; rest: string; state: string; pane_id: string; tab_id: string; name: string; agent?: string }
+type WorkerTreeView = { rows: WorkerTreeRow[]; counts: { total: number; busy: number; ask: number; done: number } }
+const NO_WORKER_TREE: WorkerTreeView = { rows: [], counts: { total: 0, busy: 0, ask: 0, done: 0 } }
+const workerTreeAtom = atom({ plugin: 'ide-mod', key: 'workerTree' } as const, NO_WORKER_TREE)
+const WORKER_TREE_KEY = 'workerTree'
+const workerTreeOnAtom = atom({ plugin: 'ide-mod', key: 'isWorkerTreeOn' } as const, true)
+/** 워커가 없을 때 기록 폴더를 다시 보는 간격 (있을 때는 WORKER_EVERY_MS마다) */
+const WORKER_TREE_IDLE_MS = 30_000
+/** 띠에 그리는 워커 줄 수: 넘으면 "… N개 더" */
+const WORKER_TREE_MAX_ROWS = 8
+let workerTreeCheckedAt = 0
+const TREE_COLOR: Record<string, { color?: Color; isDim?: boolean }> = {
+  busy: { color: 'warning' },
+  sent: { color: 'warning' },
+  ask: { color: 'error' },
+  done: { color: 'success' },
+  idle: { isDim: true },
+  closed: { isDim: true },
+}
+
+async function loadWorkerTree($: EngineInterface) {
+  const saved = await $.store.get(WORKER_TREE_KEY).catch(() => undefined)
+  if (typeof saved === 'boolean') await update($, workerTreeOnAtom, () => saved)
+}
+
+async function runWorkers($: EngineInterface, args: string[]) {
+  const dir = $.plugin.root.replace(/\/\.claude-plugin\/?$/, '')
+  return $.process.run(['node', `${dir}/bin/workers.mjs`, ...args], { timeoutMs: 10_000 }).catch(error => ({ exitCode: 127, stdout: '', stderr: String(error) }))
+}
+
+/** `workers.mjs tree --root <나> --json` 출력에서 내 트리 한 그루 */
+export function workerTreeFrom(stdout: string): WorkerTreeView {
+  try {
+    const view = (JSON.parse(stdout) as { views?: WorkerTreeView[] }).views?.[0]
+    return view !== undefined && Array.isArray(view.rows) ? { rows: view.rows, counts: { ...NO_WORKER_TREE.counts, ...view.counts } } : NO_WORKER_TREE
+  } catch {
+    return NO_WORKER_TREE
+  }
+}
+
+/** 내가 일을 맡긴 워커가 있으면 트리를 새로 받는다. 없으면 기록 폴더만 가끔 본다 (허더 밖이면 아무 일도 안 한다) */
+async function refreshWorkerTree($: EngineInterface, isForced = false) {
+  const pane = await myPaneId($)
+  if (pane === '' || !(await read($, workerTreeOnAtom))) return
+  const now = await nowOf($)
+  const cur = await read($, workerTreeAtom)
+  if (!isForced && cur.rows.length === 0 && now - workerTreeCheckedAt < WORKER_TREE_IDLE_MS) return
+  workerTreeCheckedAt = now
+  const hasMine = (await myWorkers($)).some(r => r.boss === pane && now - r.sentAt < WORKER_TTL_MS)
+  const ran = hasMine ? await runWorkers($, ['tree', '--root', pane, '--json']) : undefined
+  const view = ran !== undefined && ran.exitCode === 0 ? workerTreeFrom(ran.stdout) : NO_WORKER_TREE
+  // 허더가 잠깐 답하지 않았을 때는 그리던 트리를 그대로 둔다
+  if (ran !== undefined && ran.exitCode !== 0) return
+  if (JSON.stringify(view) !== JSON.stringify(cur)) await update($, workerTreeAtom, () => view)
+}
+
+/** 띠의 워커 트리: "워커 3 · 일하는 중 2 · 끝남 1" 아래 워커마다 한 줄. 줄을 누르면 그 패인으로 간다 */
+async function drawWorkerTree($: EngineInterface, e: RenderInput<'AbovePrompt'>, width: number): Promise<RenderElement[]> {
+  if (!(await read($, workerTreeOnAtom))) return []
+  const tree = await read($, workerTreeAtom)
+  if (tree.rows.length === 0) return []
+  const { Box, Text, Button } = $.ui.resolve(e)
+  const c = tree.counts
+  const tally = [`워커 ${c.total}`, c.busy > 0 ? `일하는 중 ${c.busy}` : '', c.ask > 0 ? `확인 대기 ${c.ask}` : '', c.done > 0 ? `끝남 ${c.done}` : ''].filter(Boolean).join(' · ')
+  const shown = tree.rows.slice(0, WORKER_TREE_MAX_ROWS)
+  return [
+    <Box key="worker-tree-head" flexDirection="row" columnGap={1} height={1} overflow="hidden">
+      <Box flexShrink={0}><Text dimColor>작업반장(나)</Text></Box>
+      <Text color={c.ask > 0 ? 'error' : c.busy > 0 ? 'warning' : 'success'} wrap="truncate-end">{tally}</Text>
+    </Box>,
+    ...shown.map(r => {
+      const tone = TREE_COLOR[r.state] ?? { isDim: true }
+      return (
+        <Box key={`worker-tree:${r.pane_id}`} flexDirection="row" height={1} overflow="hidden" width={width}>
+          <Box flexShrink={0}><Text dimColor>{r.prefix}</Text></Box>
+          <Box flexShrink={0}><Text color={tone.color} dimColor={tone.isDim}>{r.mark} </Text></Box>
+          <Button key={`worker-go:${r.pane_id}`} plain dimColor={tone.isDim === true} label={fit(r.rest, Math.max(8, width - r.prefix.length - 3))} onPress={() => void focusPane($, r.pane_id, r.tab_id, r.name || r.pane_id)} />
+        </Box>
+      )
+    }),
+    ...(tree.rows.length > shown.length ? [<Text key="worker-tree-more" dimColor>   … {tree.rows.length - shown.length}개 더 (/panes 로 모두 보기)</Text>] : []),
+  ]
 }
 
 /** 워커: 턴이 시작될 때 작업반장이 방금 넘긴 글이면 맡았다고 적는다. 사람이 직접 친 요청이면 워커에서 풀린다 */
@@ -3380,7 +3625,7 @@ async function estimateBadge($: EngineInterface): Promise<{ text: string; color?
 // bin/herdr-panes.mjs(에이전트용 스킬 herdr-panes도 같은 스크립트를 쓴다)로 탭의 패인 목록을 받아 IDE 창에 그린다.
 // 닫기는 고른 것만, 두 번 눌러야. 스크립트가 닫기 직전에 목록을 다시 받아 나(이 세션)·일하는 중인 패인은 거절한다.
 
-const panesAtom = atom({ plugin: 'ide-mod', key: 'panes' } as const, { list: [], isAll: false, at: 0 } as { list: HerdrPane[]; isAll: boolean; at: number; error?: string; isLoading?: boolean })
+const panesAtom = atom({ plugin: 'ide-mod', key: 'panes' } as const, { list: [], isAll: false, at: 0 } as { list: HerdrPane[]; isAll: boolean; at: number; error?: string; isLoading?: boolean; bossOf?: Record<string, string> })
 const panesPickedAtom = atom({ plugin: 'ide-mod', key: 'panesPicked' } as const, [] as string[])
 const panesArmedAtom = atom({ plugin: 'ide-mod', key: 'panesArmedAt' } as const, null as number | null)
 const panesResultAtom = atom({ plugin: 'ide-mod', key: 'panesResult' } as const, [] as string[])
@@ -3415,8 +3660,57 @@ async function loadPanes($: EngineInterface, isAll?: boolean) {
     return
   }
   const ids = new Set(list.map(p => p.pane_id))
-  await update($, panesAtom, () => ({ list: list ?? [], isAll: all, at }))
+  // 작업반장 → 워커 사이: 목록에서 워커를 작업반장 아래에 트리로 그린다
+  const tree = await runWorkers($, ['tree', '--json'])
+  const bossOf = tree.exitCode === 0 ? bossOfFrom(tree.stdout) : {}
+  await update($, panesAtom, () => ({ list: list ?? [], isAll: all, at, bossOf }))
   await update($, panesPickedAtom, picked => picked.filter(id => ids.has(id)))
+}
+
+/** `workers.mjs tree --json` 출력에서 워커 패인 → 작업반장 패인 */
+export function bossOfFrom(stdout: string): Record<string, string> {
+  type Node = { pane_id: string; children?: Node[] }
+  const out: Record<string, string> = {}
+  const walk = (n: Node) => {
+    for (const k of n.children ?? []) {
+      out[k.pane_id] = n.pane_id
+      walk(k)
+    }
+  }
+  try { for (const t of (JSON.parse(stdout) as { trees?: Node[] }).trees ?? []) walk(t) } catch { /* 트리 없이 */ }
+  return out
+}
+
+export type PaneTreeRow = { pane: HerdrPane; prefix: string; workers: number; boss?: string }
+/**
+ * 패인 목록을 작업반장 → 워커 순서로: 같은 탭의 워커는 작업반장 바로 아래에 ├─ └─ 로 달고,
+ * 작업반장이 다른 탭(또는 목록 밖)에 있는 워커는 제자리에 두고 boss만 적는다
+ */
+export function paneTreeOrder(list: HerdrPane[], bossOf: Record<string, string>): PaneTreeRow[] {
+  const byId = new Map(list.map(p => [p.pane_id, p]))
+  const nested = (p: HerdrPane) => {
+    const boss = byId.get(bossOf[p.pane_id] ?? '')
+    return boss !== undefined && boss.tab_id === p.tab_id && boss.pane_id !== p.pane_id ? boss : undefined
+  }
+  const kids = new Map<string, HerdrPane[]>()
+  for (const p of list) {
+    const boss = nested(p)
+    if (boss !== undefined) kids.set(boss.pane_id, [...(kids.get(boss.pane_id) ?? []), p])
+  }
+  const out: PaneTreeRow[] = []
+  const seen = new Set<string>()
+  const emit = (p: HerdrPane, prefix: string, indent: string) => {
+    if (seen.has(p.pane_id)) return
+    seen.add(p.pane_id)
+    const mine = kids.get(p.pane_id) ?? []
+    const boss = bossOf[p.pane_id]
+    out.push({ pane: p, prefix, workers: mine.length, ...(boss !== undefined && nested(p) === undefined ? { boss } : {}) })
+    mine.forEach((k, i) => emit(k, `${indent}${i === mine.length - 1 ? '└─ ' : '├─ '}`, `${indent}${i === mine.length - 1 ? '   ' : '│  '}`))
+  }
+  for (const p of list) if (nested(p) === undefined) emit(p, '', '')
+  // 서로 물린 사이처럼 뿌리가 없는 것도 빠뜨리지 않는다
+  for (const p of list) emit(p, '', '')
+  return out
 }
 
 /** /panes [all]: IDE 창을 허더 세션 화면으로 */
@@ -3531,19 +3825,22 @@ async function drawPanes($: EngineInterface, e: RenderInput<'Pane'>, width: numb
   // 패인마다 두 줄(이름 줄 + 하는 일 줄), 모든 탭이면 탭마다 머리 줄 하나
   const myTab = panes.list.find(p => p.self)?.tab_id ?? ''
   const room = Math.max(2, rows - out.length)
-  const shown: HerdrPane[] = []
+  const ordered = paneTreeOrder(panes.list, panes.bossOf ?? {})
+  const nameOfPane = (id: string) => oneLine(panes.list.find(x => x.pane_id === id)?.name || id, 24)
+  const shown: PaneTreeRow[] = []
   let used = 0
   let lastTab = ''
-  for (const p of panes.list) {
-    const need = 2 + (panes.isAll && p.tab_id !== lastTab ? 1 : 0)
-    if (used + need > room - (shown.length < panes.list.length - 1 ? 1 : 0)) break
+  for (const row of ordered) {
+    const need = 2 + (panes.isAll && row.pane.tab_id !== lastTab ? 1 : 0)
+    if (used + need > room - (shown.length < ordered.length - 1 ? 1 : 0)) break
     used += need
-    lastTab = p.tab_id
-    shown.push(p)
+    lastTab = row.pane.tab_id
+    shown.push(row)
   }
   let goKey = 0
   lastTab = ''
-  for (const p of shown) {
+  for (const row of shown) {
+    const p = row.pane
     if (panes.isAll && p.tab_id !== lastTab) {
       lastTab = p.tab_id
       out.push(<Text key={`pane-tab:${p.tab_id}`} bold color={p.tab_id === myTab ? 'claude' : undefined} wrap="truncate-end">▸ 탭 {p.tab_name || p.tab_id}{p.tab_id === myTab ? ' (여기)' : ''}</Text>)
@@ -3555,6 +3852,7 @@ async function drawPanes($: EngineInterface, e: RenderInput<'Pane'>, width: numb
     const hotkey = !p.self && goKey < 9 ? String((goKey += 1)) : undefined
     out.push(
       <Box key={`pane-row:${p.pane_id}`} flexDirection="row" columnGap={1} height={1} overflow="hidden" width={width}>
+        {row.prefix !== '' && <Box flexShrink={0}><Text dimColor>{row.prefix.trimEnd()}</Text></Box>}
         <Box flexShrink={0}>
           {p.self
             ? <Text dimColor> 나 </Text>
@@ -3573,9 +3871,9 @@ async function drawPanes($: EngineInterface, e: RenderInput<'Pane'>, width: numb
             <Button key={`pane-bring:${p.pane_id}`} plain label="← 여기로" onPress={() => void bringPane($, p.pane_id, name)} />
           </Box>
         )}
-        <Text dimColor wrap="truncate-end">{p.agent || '셸'} · {p.pane_id}</Text>
+        <Text dimColor wrap="truncate-end">{p.agent || '셸'} · {p.pane_id}{row.workers > 0 ? ` · 작업반장 (워커 ${row.workers})` : ''}{row.boss !== undefined ? ` · 작업반장: ${nameOfPane(row.boss)}` : ''}</Text>
       </Box>,
-      <Box key={`pane-doing:${p.pane_id}`} height={1} overflow="hidden" width={width} paddingLeft={6}>
+      <Box key={`pane-doing:${p.pane_id}`} height={1} overflow="hidden" width={width} paddingLeft={6 + row.prefix.length}>
         <Text wrap="truncate-end" dimColor={p.status !== 'working'} color={p.status === 'working' ? 'warning' : undefined}>{doing !== '' ? `↳ ${doing}` : '↳ (아직 한 일이 없어요)'}</Text>
       </Box>,
     )
@@ -3589,7 +3887,7 @@ async function drawPanes($: EngineInterface, e: RenderInput<'Pane'>, width: numb
 const autoOpenedAtom = atom({ plugin: 'ide-mod', key: 'autoOpened' } as const, false)
 const AUTO_OPEN_KEY = 'autoOpen'
 
-/** 설정(userConfig auto_open)보다 /ide auto on|off로 정한 값이 먼저다 */
+/** 설정(userConfig auto_open, 기본 꺼짐)보다 /ide auto on|off로 정한 값이 먼저다 */
 async function isAutoOpenOn($: EngineInterface) {
   const saved = await $.store.get(AUTO_OPEN_KEY).catch(() => undefined)
   return typeof saved === 'boolean' ? saved : autoOpenDefault
@@ -3600,13 +3898,15 @@ async function autoOpenIde($: EngineInterface) {
   isAutoOpenPending = false
   if (await read($, autoOpenedAtom)) return
   if (!(await isAutoOpenOn($))) return
+  // 다른 세션의 일꾼으로 도는 세션(비대화형·IDE_MOD_WORKER=1)은 켜져 있어도 열지 않는다
+  if ((await quietWorker($).catch(() => undefined)) !== undefined) return
   await update($, autoOpenedAtom, () => true)
   await $.ui.open({ id: PANE, title: 'IDE', rows: 36, columns: 150 }).catch(() => undefined)
 }
 
 // ════════════════ 연결 ════════════════
 export const register: Register = (on, options) => {
-  autoOpenDefault = options?.auto_open !== false
+  autoOpenDefault = options?.auto_open === true
   on('session.start', async ($, e, next) => {
     // 이름이 다른 플러그인과 겹쳐 하나가 거절돼도 나머지는 등록되게 따로 부른다
     await $.command.register({ name: 'ide', description: 'IDE 창: 파일 트리 + 탭 에디터 (auto on|off 자동으로 열기 · links auto|app|ide 답변 속 경로 열 곳 · addr on|off 띠의 핸드오프 줄)', argumentHint: '[경로|auto on|off|links auto|app|ide|addr on|off]' }).catch(() => undefined)
@@ -3614,15 +3914,16 @@ export const register: Register = (on, options) => {
     isHeadless = !e.isInteractive && e.surface === null
     await $.command.register({ name: 'open', description: 'IDE 창에서 폴더나 파일을 엽니다', argumentHint: '[경로]' }).catch(() => undefined)
     await $.command.register({ name: 'lecture', description: '강의 모드: Claude가 하는 일을 입력창 위에 쉬운 한국어 자막으로', argumentHint: '[on|off]' }).catch(() => undefined)
-    await $.command.register({ name: 'handoff', description: '이 세션을 다른 세션에 넘기거나(세션 이름), 다른 사람에게 Artifact로 넘기고 받습니다 (share·publish·receive)', argumentHint: '[세션 이름 [메모] | share [메모] | publish | receive <링크>]' }).catch(() => undefined)
+    await $.command.register({ name: 'handoff', description: '이 세션 대화 기록 주소를 보여 주고, 다른 세션에 넘기거나(세션 이름), 다른 사람에게 Artifact로 넘기고 받습니다 (note·share·publish·receive)', argumentHint: '[note | 세션 이름 [메모] | share [메모] | publish | receive <링크>]' }).catch(() => undefined)
     await $.command.register({ name: 'cache', description: '프롬프트 캐시 유지: 쉬는 동안 캐시가 사라지기 직전에 한 번씩 다시 읽어 살려 둡니다', argumentHint: '[now|keep 2h|90m|off]' }).catch(() => undefined)
     await $.command.register({ name: 'limits', description: '입력창 위 사용 한도 띠 (세션·Claude·Codex·Antigravity)', argumentHint: '[line|rows|off|refresh]' }).catch(() => undefined)
     await $.command.register({ name: 'style-gate', description: '한국어 문체 게이트: 원고의 AI티 지표를 검사 (자동 검사 on/off)', argumentHint: '[파일|on|off]' }).catch(() => undefined)
     await loadRequests($).catch(() => undefined)
     await loadAlert($).catch(() => undefined)
     await loadHandoffLine($).catch(() => undefined)
+    await loadWorkerTree($).catch(() => undefined)
     await loadEstimate($).catch(() => undefined)
-    await $.command.register({ name: 'panes', description: '허더 탭의 세션(패인)을 한 번에 보고, 끝난 것을 골라 닫습니다 (all: 모든 탭)', argumentHint: '[all]' }).catch(() => undefined)
+    await $.command.register({ name: 'panes', description: '허더 탭의 세션(패인)을 한 번에 보고, 끝난 것을 골라 닫습니다 (all: 모든 탭 · tree: 작업반장 → 워커 트리, tree on|off: 띠의 내 워커 트리)', argumentHint: '[all|tree [on|off]]' }).catch(() => undefined)
     await $.command.register({ name: 'estimate', description: '예상 소요시간: 요청마다 에이전트가 첫 줄에 "⏱ 예상 N분"을 적게 합니다 (기본 켜짐)', argumentHint: '[on|off]' }).catch(() => undefined)
     const started = await next(e)
     if (e.isInteractive) await autoOpenIde($).catch(() => undefined)
@@ -3657,7 +3958,23 @@ export const register: Register = (on, options) => {
     return { text: await openIde($, e.args ?? '') }
   })
   on('command.run', { command: 'open' }, async ($, e) => ({ text: await openIde($, e.args ?? '.') }))
-  on('command.run', { command: 'panes' }, async ($, e) => ({ text: await openPanes($, /^all$/i.test((e.args ?? '').trim())) }))
+  on('command.run', { command: 'panes' }, async ($, e) => {
+    const arg = (e.args ?? '').trim()
+    // /panes tree: 작업반장 → 워커 트리를 글로. on|off는 입력창 위 띠의 내 워커 트리
+    const tree = /^tree(?:\s+(on|off))?$/i.exec(arg)
+    if (tree === null) return { text: await openPanes($, /^all$/i.test(arg)) }
+    if ((await herdrPaneId($)) === '') return { text: '허더 안에서만 써요.' }
+    if (tree[1] !== undefined) {
+      const isOn = tree[1].toLowerCase() === 'on'
+      await $.store.set(WORKER_TREE_KEY, isOn)
+      await update($, workerTreeOnAtom, () => isOn)
+      if (isOn) await refreshWorkerTree($, true).catch(() => undefined)
+      else await update($, workerTreeAtom, () => NO_WORKER_TREE)
+      return { text: `입력창 위 띠의 워커 트리(내가 일을 맡긴 패인들): ${isOn ? '켜짐' : '꺼짐'} (/panes tree ${isOn ? 'off' : 'on'}로 바꾸기)` }
+    }
+    const ran = await runWorkers($, ['tree'])
+    return { text: ran.exitCode === 0 ? ran.stdout.trim() : `워커 트리를 받지 못했어요: ${oneLine(ran.stderr || ran.stdout || `exit ${ran.exitCode}`, 120)}` }
+  })
 
   on('command.run', { command: 'lecture' }, async ($, e) => {
     const arg = (e.args ?? '').trim()
@@ -3667,15 +3984,21 @@ export const register: Register = (on, options) => {
     return { text: isOn ? '강의 모드를 켰어요. 입력창 위에 자막이 떠요 (/lecture off로 끄기).' : '강의 모드를 껐어요.' }
   })
 
-  // /handoff: 인자가 없으면 핸드오프 글을 보여 주고 화면을 열고, 세션 이름(또는 ref)으로 시작하면 그 세션에 보낸다
+  // /handoff: 인자가 없으면 대화 기록 주소만, note면 핸드오프 글 전체, 세션 이름(또는 ref)으로 시작하면 그 세션에 보낸다
   on('command.run', { command: 'handoff' }, async ($, e) => {
     const arg = (e.args ?? '').trim()
-    if (arg === '') {
-      const { text } = await currentHandoff($)
+    if (arg === '' || arg === 'note') {
+      const { info, text } = await currentHandoff($)
       await update($, leftModeAtom, () => 'handoff')
       await update($, handoffViewAtom, () => 'local')
-      await loadPeers($).catch(() => undefined)
-      return { text: `${text}\n\n(/ide 창의 핸드오프 화면에서 보낼 세션을 고르거나 c로 복사하세요. /handoff <세션 이름> [메모]로 바로 보낼 수도 있어요. 다른 PC의 사람에게는 /handoff share [메모].)` }
+      await update($, handoffDetailAtom, () => arg === 'note')
+      isHandoffCopied = false
+      if (arg === 'note') {
+        await loadPeers($).catch(() => undefined)
+        return { text: `${text}\n\n(/ide 창의 핸드오프 화면에서 보낼 세션을 고르거나 c로 복사하세요. /handoff <세션 이름> [메모]로 바로 보낼 수도 있어요. 다른 PC의 사람에게는 /handoff share [메모].)` }
+      }
+      // 인자가 없으면 주소부터: 다른 세션에 붙여 넣을 대화 기록 주소 한 줄
+      return { text: `${info.transcript ?? `대화 기록 파일을 아직 못 찾았어요 (세션 ID ${info.id})`}\n\n(이 세션 대화 기록 주소예요. 핸드오프 글 전체는 /handoff note, 다른 세션에 바로 보내기는 /handoff <세션 이름> [메모], 다른 PC의 사람에게는 /handoff share [메모].)` }
     }
     // 다른 사람에게: share로 인수인계서를 쓰고(미리보기), publish로 게시, receive로 받는다
     const sub = /^(share|publish|receive)(?:\s+([\s\S]*))?$/.exec(arg)
@@ -3931,7 +4254,8 @@ export const register: Register = (on, options) => {
     const width = Math.max(10, e.props.bodyColumns)
     const limits = await drawLimits($, e, width).catch(() => [] as RenderElement[])
     const handoffLine = await drawHandoffLine($, e, width).catch(() => [] as RenderElement[])
-    if (!isLecture && !showGate && limits.length === 0 && handoffLine.length === 0) return next(e)
+    const workerTree = await drawWorkerTree($, e, width).catch(() => [] as RenderElement[])
+    if (!isLecture && !showGate && limits.length === 0 && handoffLine.length === 0 && workerTree.length === 0) return next(e)
     const { Box, Text, Button } = $.ui.resolve(e)
     await read($, tickAtom)
     const below = await next(e)
@@ -3960,6 +4284,7 @@ export const register: Register = (on, options) => {
         )}
         {below}
         {limits}
+        {workerTree}
         {handoffLine}
       </Box>
     )

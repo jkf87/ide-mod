@@ -33,3 +33,14 @@ HP="${CLAUDE_PLUGIN_ROOT}/bin/herdr-panes.mjs"
 
 - 다른 패인에 글자·키를 보내지 않는다 (`herdr pane send-text`·`send-keys`·`run` 금지).
 - 닫은 패인은 되살릴 수 없다. 사용자가 고르지 않은 패인을 "정리"하지 않는다.
+
+## 작업반장 → 워커 트리
+
+누가 누구에게 일을 넘겼는지는 같은 플러그인의 `bin/workers.mjs`로 본다 (`herdr-panes.mjs`와 같은 폴더).
+
+```
+node <플러그인>/bin/workers.mjs tree          # 모든 작업반장과 그 워커
+node <플러그인>/bin/workers.mjs tree --mine   # 내 패인 아래만
+```
+
+`●` 일하는 중 · `◌` 방금 보냄 · `?` 확인 대기 · `✓` 끝남 · `○` 쉼. 사용자가 "워커들 어떻게 됐어"라고 물으면 이 출력을 그대로 보여 준다.
