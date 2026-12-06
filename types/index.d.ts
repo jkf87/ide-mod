@@ -217,6 +217,11 @@ declare module 'claude-code' {
       /** 메인 에이전트가 백그라운드로 돌려 둔 명령·워크플로 (작업 ID → 시작 시각); 남아 있으면 "끝남" 소리를 미룬다 */
       bgWork: Record<string, number>
 
+      // ── 세션 길이 ──
+      sessionLengthConfig: { on: boolean; threshold: number }
+      sessionContextTokens: number
+      sessionLengthNotified: number | null
+
       // ── 예상 소요시간 ──
       /** 요청마다 에이전트가 첫 줄에 예상 소요시간을 적게 할지 */
       isEstimateOn: boolean

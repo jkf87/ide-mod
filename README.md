@@ -47,6 +47,7 @@ Claude Code 터미널 세션에서 아래 한 줄을 입력하세요.
 | `/handoff share [메모]` · `publish` · `receive <링크>` | 다른 PC의 사람에게 넘겨요. share 한 번으로 인수인계서를 써서 비공개 Artifact에 올리고 링크를 보여 줘요. publish는 다시 게시, 받는 사람은 receive로 입력창에 받아요 |
 | `/cache [now\|keep 2h\|off]` | 프롬프트 캐시 수명과 유지 상태를 보고, 지금 살리거나 유지 시간을 바꿔요 |
 | `/limits [line\|rows\|off\|refresh]` | 입력창 위 사용 한도 띠의 모양을 바꾸거나 지금 다시 받아요. 인자 없이 치면 현재 값을 글로 보여 줘요 |
+| `/session-length [on\|off\|<숫자>k]` | 맥락이 기준(기본 20만 토큰)을 넘으면 새 세션 제안을 안내하고, 보드 머리에 지금 맥락 크기를 보여 줘요 |
 | `/style-gate [파일\|on\|off]` | 한국어 원고의 AI티 지표를 검사해요. 켜 두면 Claude가 `.md`·`.txt`를 쓸 때마다 자동으로 검사해요 |
 
 전체 화면 레이아웃(fullscreen)에서 쓰면 창이 대화 옆에 넓게 붙어서 IDE처럼 보여요. 창 크기는 직접 끌어서 바꿀 수 있어요.

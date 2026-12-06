@@ -1089,6 +1089,60 @@ describe('작업 진행', () => {
     await ui.unmount()
   })
 
+  test('세션 길이: 메인 usage·첫 안내·10만 간격·2배·off와 요청 조건', async ($, on) => {
+    const world = fakeWorld(on)
+    let tokens = 199_999
+    on('turn.step', async function* () {
+      yield { kind: 'stop', stopReason: 'end_turn', usage: { model: 'm', input_tokens: 999, cache_read_input_tokens: tokens - 1000, cache_creation_input_tokens: 1, output_tokens: 90_000 }, ref: 1 } as never
+      return { turnId: 't1', index: 0, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
+    })
+    const step = async (agentId?: string) => {
+      for await (const c of $.turn.step({ turnId: 't1', index: 0, model: 'm', messageCount: 1, ...(agentId === undefined ? {} : { agentId }) })) void c
+    }
+    const submit = async (extra = {}) => {
+      world.contexts.length = 0
+      await $.prompt.submit({ text: '새 작업 해줘', origin: { kind: 'composer' }, ...extra } as never)
+      return world.contexts.filter(c => c.startsWith('[세션 길이'))
+    }
+    await step()
+    expect(await submit()).toEqual([])
+    tokens = 200_000
+    await step('sub-1')
+    expect(await submit()).toEqual([])
+    await step()
+    expect(await submit({ turnId: 'busy' })).toEqual([])
+    expect(await submit({ origin: { kind: 'task-notification' } })).toEqual([])
+    expect((await submit())[0]).toContain('약 20만 토큰이에요(기준 20만)')
+    expect(world.contexts.some(c => c.includes('예상 소요시간'))).toBe(true)
+    expect(await submit()).toEqual([])
+    tokens = 299_999
+    await step()
+    expect(await submit()).toEqual([])
+    tokens = 300_000
+    await step()
+    expect((await submit()).length).toBe(1)
+    tokens = 400_000
+    await step()
+    expect((await submit())[0]).toContain('이번에는 주제와 상관없이 새 세션을 제안하세요.')
+    expect(JSON.stringify(await $.command.run(typed('session-length', 'off')))).toContain('꺼짐')
+    tokens = 500_000
+    await step()
+    expect(await submit()).toEqual([])
+    await $.command.run(typed('session-length', 'on'))
+    await $.command.run(typed('session-length', '600k'))
+    expect(world.store.get('session-length')).toEqual({ on: true, threshold: 600_000 })
+    expect(await submit()).toEqual([])
+    expect(JSON.stringify(await $.command.run(typed('session-length', '')))).toContain('지금 맥락 50만')
+    expect(JSON.stringify(await $.command.run(typed('session-length', '0k')))).toContain('쓰는 법')
+    await $.command.run(typed('open', '/work'))
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: props(140, 40) })
+    const badge = async () => (await ui.findAll({ type: 'Text' })).find(t => String(t.text).startsWith('맥락 '))
+    expect((await badge())?.text).toBe('맥락 50만')
+    await $.command.run(typed('session-length', '200k'))
+    expect((await badge())?.props.color).toBe('warning')
+    await ui.unmount()
+  })
+
   test('예상 소요시간: 요청에 안내를 붙이고, 안 적으면 다시 적게 하고, 넘기면 새 예상을 적게 한다', async ($, on) => {
     const world = fakeWorld(on)
     const clock = mock.clock(on)

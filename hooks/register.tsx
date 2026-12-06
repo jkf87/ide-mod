@@ -70,6 +70,7 @@ function registerTurns(on: On) {
       if (firstAt === undefined && chunk.kind !== 'engine') firstAt = await now()
       if (chunk.kind === 'stop' && chunk.usage !== null) {
         const usage = chunk.usage
+        await update($, sessionContextAtom, () => usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens).catch(() => undefined)
         const endAt = await now()
         void notePerf($, usage, sentAt, firstAt, endAt).catch(() => undefined)
       }
@@ -245,12 +246,15 @@ async function drawBoard($: EngineInterface, e: RenderInput<'Pane'>, withSys = t
   startTimers($)
   const alert = await alertModeOf($)
   const estBadge = await estimateBadge($).catch(() => undefined)
+  const contextTokens = await read($, sessionContextAtom)
+  const lengthConfig = await read($, sessionLengthConfigAtom)
   await read($, tickAtom)
   const sessionId = await $.session.id().catch(() => '')
   const header = (
     <Box key="board-header" {...barRow(e.surface)}>
       {sessionId !== '' && <Text dimColor wrap="truncate-end">세션 {sessionId.slice(0, 8)}</Text>}
       {estBadge !== undefined && <Text key="estimate" color={estBadge.color} wrap="truncate-end">{estBadge.text}</Text>}
+      <Text key="session-length" color={contextTokens >= lengthConfig.threshold ? 'warning' : 'subtle'} wrap="truncate-end">{`맥락 ${sessionMan(contextTokens)}만`}</Text>
       <Button key="board-handoff" plain hotkey="i" label="핸드오프" onPress={() => void openHandoff($, e.surface)} />
       <Button key="board-alert" plain hotkey="d" label={ALERT_LABEL[alert]} onPress={() => void cycleAlert($)} />
     </Box>
@@ -3547,6 +3551,31 @@ async function pauseClock($: EngineInterface, ms: number) {
   if (ms > 0) await update($, turnClockAtom, c => (c === null ? c : { ...c, pausedMs: c.pausedMs + ms }))
 }
 
+// ════════════════ 세션 길이 ════════════════
+const SESSION_LENGTH_KEY = 'session-length'
+const sessionLengthConfigAtom = atom({ plugin: 'ide-mod', key: 'sessionLengthConfig' } as const, { on: true, threshold: 200_000 })
+const sessionContextAtom = atom({ plugin: 'ide-mod', key: 'sessionContextTokens' } as const, 0)
+const sessionLengthNotifiedAtom = atom({ plugin: 'ide-mod', key: 'sessionLengthNotified' } as const, null as number | null)
+const sessionMan = (tokens: number) => String(Math.round(tokens / 1000) / 10)
+
+async function loadSessionLength($: EngineInterface) {
+  const saved = await $.store.get(SESSION_LENGTH_KEY).catch(() => undefined)
+  if (typeof saved !== 'object' || saved === null) return
+  const config = saved as { on?: unknown; threshold?: unknown }
+  if (typeof config.on === 'boolean' && typeof config.threshold === 'number' && Number.isSafeInteger(config.threshold) && config.threshold > 0) {
+    await update($, sessionLengthConfigAtom, () => ({ on: config.on as boolean, threshold: config.threshold as number }))
+  }
+}
+
+async function sessionLengthNote($: EngineInterface): Promise<string | undefined> {
+  const config = await read($, sessionLengthConfigAtom)
+  const tokens = await read($, sessionContextAtom)
+  const last = await read($, sessionLengthNotifiedAtom)
+  if (!config.on || tokens < config.threshold || (last !== null && tokens >= last && tokens - last < 100_000)) return undefined
+  await update($, sessionLengthNotifiedAtom, () => tokens)
+  return `[세션 길이 · ide-mod] 지금 이 세션 맥락은 약 ${sessionMan(tokens)}만 토큰이에요(기준 ${sessionMan(config.threshold)}만). 이 요청이 앞 작업과 주제가 다르거나 새로 큰 일이면, 답 첫머리에 새 세션에서 시작하자고 한 줄 제안하고 이어갈 파일 경로(지시서·결과 파일)를 적으세요. 같은 일의 짧은 후속이면 제안하지 않아도 돼요.${tokens >= config.threshold * 2 ? ' 맥락이 기준의 2배를 넘었어요. 이번에는 주제와 상관없이 새 세션을 제안하세요.' : ''}`
+}
+
 // ════════════════ 예상 소요시간 ════════════════
 // 사람이 보낸 요청마다 에이전트가 첫 줄에 "⏱ 예상 N분"을 적게 한다.
 // 1) 요청을 보낼 때 그렇게 하라는 안내를 모델만 읽는 context로 붙이고
@@ -3923,6 +3952,8 @@ export const register: Register = (on, options) => {
     await loadHandoffLine($).catch(() => undefined)
     await loadWorkerTree($).catch(() => undefined)
     await loadEstimate($).catch(() => undefined)
+    await loadSessionLength($).catch(() => undefined)
+    await $.command.register({ name: 'session-length', description: '세션 길이 안내: 켜짐·기준·지금 맥락 크기', argumentHint: '[on|off|<숫자>k]' }).catch(() => undefined)
     await $.command.register({ name: 'panes', description: '허더 탭의 세션(패인)을 한 번에 보고, 끝난 것을 골라 닫습니다 (all: 모든 탭 · tree: 작업반장 → 워커 트리, tree on|off: 띠의 내 워커 트리)', argumentHint: '[all|tree [on|off]]' }).catch(() => undefined)
     await $.command.register({ name: 'estimate', description: '예상 소요시간: 요청마다 에이전트가 첫 줄에 "⏱ 예상 N분"을 적게 합니다 (기본 켜짐)', argumentHint: '[on|off]' }).catch(() => undefined)
     const started = await next(e)
@@ -4063,6 +4094,21 @@ export const register: Register = (on, options) => {
     return { text: lines.join('\n') }
   })
 
+  on('command.run', { command: 'session-length' }, async ($, e) => {
+    const arg = (e.args ?? '').trim().toLowerCase()
+    const config = { ...await read($, sessionLengthConfigAtom) }
+    const match = arg.match(/^(\d+(?:\.\d+)?)k$/)
+    const threshold = match === null ? undefined : Number(match[1]) * 1000
+    if (arg === 'on' || arg === 'off') config.on = arg === 'on'
+    else if (threshold !== undefined && Number.isSafeInteger(threshold) && threshold > 0) config.threshold = threshold
+    else if (arg !== '') return { text: '쓰는 법: /session-length [on|off|<숫자>k]' }
+    if (arg !== '') {
+      await $.store.set(SESSION_LENGTH_KEY, config)
+      await update($, sessionLengthConfigAtom, () => ({ ...config }))
+    }
+    return { text: `세션 길이: ${config.on ? '켜짐' : '꺼짐'} · 기준 ${sessionMan(config.threshold)}만 토큰 · 지금 맥락 ${sessionMan(await read($, sessionContextAtom))}만 토큰` }
+  })
+
   on('command.run', { command: 'estimate' }, async ($, e) => {
     const arg = (e.args ?? '').trim().toLowerCase()
     if (arg === 'on' || arg === 'off') {
@@ -4129,7 +4175,13 @@ export const register: Register = (on, options) => {
       const isRequest = REQUEST_ORIGINS.includes(e.origin.kind) && text !== '' && !isMachineText(text) && !/^\/[\w:.-]+$/.test(text)
       if (isRequest) await addRequest($, text, e.turnId)
       // 쉬는 중에 보낸 새 요청에만 예상 소요시간 안내를 붙인다 (일하는 중에 끼워 넣은 말은 같은 요청이다)
-      if (isRequest && e.turnId === undefined && (await read($, estimateOnAtom))) return next({ ...e, context: [...(e.context ?? []), ESTIMATE_BRIEF] })
+      if (isRequest && e.turnId === undefined) {
+        const context = [...(e.context ?? [])]
+        if (await read($, estimateOnAtom)) context.push(ESTIMATE_BRIEF)
+        const lengthNote = await sessionLengthNote($)
+        if (lengthNote !== undefined) context.push(lengthNote)
+        return next({ ...e, context })
+      }
     } catch {
       // 기록은 덤이라 실패해도 프롬프트는 그대로 간다
     }
