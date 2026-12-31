@@ -42,3 +42,13 @@ node ~/ide-mod/bin/codex-handoff.mjs --json
 워커 턴의 완료 이벤트는 외부 notify 명령에 전달하지 않아요. 사람 턴은 기존 notify 프로그램에 원래 인자와 JSON을 그대로 넘겨요. 기존 notify가 없으면 래퍼도 설치하지 않아요. 터미널 자체의 벨·배너는 Codex의 별도 `tui.notifications` 설정을 따라요.
 
 Codex CLI 0.171.0 및 Herdr 0.9.5에서 확인했어요. [Codex 훅](https://learn.chatgpt.com/docs/hooks) · [알림 설정](https://learn.chatgpt.com/docs/config-file/config-advanced#notifications) · [상태줄 명령](https://learn.chatgpt.com/docs/developer-commands?surface=cli) · [스킬](https://learn.chatgpt.com/docs/build-skills)
+
+## 쉬는 세션의 캐시를 데워요
+
+`bin/cache-tick.mjs`는 허더 패인에 떠 있는 Codex 세션의 캐시 상태를 적고, **직접 켠 세션만** 캐시가 사라지기 전에 한 번 읽어요. 기본은 꺼짐이고 「전부 켜기」로도 켜지지 않아요. Codex 캐시는 데우지 않아도 2시간쯤 남기 때문이에요(이 맥의 기록으로 잰 추정값).
+
+- 쉰 지 85분이 되면 `codex exec fork <ID> --ephemeral`로 대화를 한 번 읽어요. 원래 대화와 세션 목록에는 아무것도 남지 않아요. 읽기 전용 샌드박스로 돌고 훅·MCP·알림을 꺼요.
+- 쉬는 동안 3번, 4시간 30분까지만 보내요. 대화가 2만 토큰 미만이거나, 일하는 중이거나, 사용 한도가 95%를 넘었거나 한도를 읽지 못하면 보내지 않아요.
+- 캐시에 닿지 않으면 멈추고 까닭을 적어요. 껐다가 다시 켜면 한 번 더 해 봐요.
+
+늘 떠 있는 프로그램이 아니에요. 누가 1분마다 불러 줘야 돌아요. 파일도 요청도 없이 상태만 보려면 `node ~/ide-mod/bin/cache-tick.mjs --dry-run`을 실행하세요. Codex CLI 0.180.0-alpha.5.1에서 확인했어요.

@@ -1,7 +1,7 @@
-import { describe, expect, mock, test } from 'claude-code/testing'
+import { describe, expect, mock, test, type TestBody } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { answerGist, drawsLinks, pathsIn, donePaneIds, isRevealHref, middleCut, tildePath, baseName, isInside, isWinPath, joinPath, openCommands, parentOf, alertLines, herdrNameOf, herdrSendTargets, workerSummary, workerBundleLines, workerReason, takesWorkerTurn, workerFileName, sentWorkerRec, bossOfFrom, paneTreeOrder, workerTreeFrom, type WorkerRec, fileHref, linkifyPaths, pathOfHref, backgroundTaskId, endedTaskIds, parseEstimate, blockStarts, cacheHitOf, cacheNote, shouldKeepWarm, parseAgyHistory, parseCodexPrompts, captionFor, dotGauge, fitLine, lineGroups, normLayout, type GaugeKind, fit, handoffNote, isMachineText, parseAgyUsage, parseClaudeUsage, parseCodexLimits, parsePeers, parseSysStat, personText, pickPeer, requestsAsText, shortTokens, styleGate, tokPerSecOf, untilReset } from '../hooks/register'
+import { answerGist, drawsLinks, pathsIn, donePaneIds, isRevealHref, middleCut, tildePath, baseName, isInside, isWinPath, joinPath, openCommands, parentOf, alertLines, herdrNameOf, herdrSendTargets, workerSummary, workerBundleLines, workerReason, takesWorkerTurn, workerFileName, sentWorkerRec, bossOfFrom, paneTreeOrder, workerTreeFrom, type WorkerRec, fileHref, linkifyPaths, pathOfHref, backgroundTaskId, endedTaskIds, parseEstimate, blockStarts, cacheHitOf, cacheNote, cacheSettingOf, parseCacheControl, shouldKeepWarm, parseAgyHistory, parseCodexPrompts, captionFor, dotGauge, fitLine, lineGroups, normLayout, type GaugeKind, fit, handoffNote, isMachineText, parseAgyUsage, parseClaudeUsage, parseCodexLimits, parsePeers, parseSysStat, personText, pickPeer, requestsAsText, shortTokens, styleGate, tokPerSecOf, untilReset } from '../hooks/register'
 import { artifactUrlOf, gitInfoFrom, gitNotes, handoffFromText, handoffPage, receivePrompt, redactSecrets, savedPathOf, shareDoc, webUrlOf } from '../hooks/share'
 
 // ── 가짜 작업 폴더 (테스트 엔진은 상대 경로를 플러그인 폴더 기준으로 풀어서 절대 경로만 쓴다) ──
@@ -33,7 +33,7 @@ const real = (p: string) => {
   return abs
 }
 
-type World = { herdrPane?: string; env?: Record<string, string | undefined>; noTranscript?: boolean; opened: number; rhwpCalls: string[]; scripts: string[]; saved?: unknown; sent: { to: string; text: string }[]; copied: string[]; extraRuns?: (argv: string[]) => string | undefined; taskSeq?: number; contexts: string[]; listing?: string; bgBash?: string; store: Map<string, unknown>; written: Map<string, string> }
+type World = { fileStats: string[]; fileLists: string[]; herdrPane?: string; env?: Record<string, string | undefined>; noTranscript?: boolean; opened: number; rhwpCalls: string[]; scripts: string[]; saved?: unknown; sent: { to: string; text: string }[]; copied: string[]; extraRuns?: (argv: string[]) => string | undefined; taskSeq?: number; contexts: string[]; listing?: string; bgBash?: string; store: Map<string, unknown>; written: Map<string, string>; sessionId?: string; onRead?: (path: string) => string | undefined; states?: { name: string; mtimeMs: number }[] }
 
 const LISTING = `This session is 모드에 대해 [634505] — the name other sessions use to message it.
 
@@ -44,10 +44,11 @@ Peer sessions (2):
 const IDLE_LISTING = LISTING.replace('·  busy  ·', '·  idle  ·')
 
 function fakeWorld(on: On): World {
-  const world: World = { opened: 0, rhwpCalls: [], scripts: [], sent: [], copied: [], contexts: [], store: new Map(), written: new Map() }
+  const world: World = { fileStats: [], fileLists: [], opened: 0, rhwpCalls: [], scripts: [], sent: [], copied: [], contexts: [], store: new Map(), written: new Map() }
   on('session.cwd', () => ({ value: ROOT }))
   on('env.get', ($, e) => ({ value: e.name === 'HERDR_PANE_ID' ? world.herdrPane : world.env !== undefined && e.name in world.env ? world.env[e.name] : '/home/me' }))
   on('fs.stat', ($, e) => {
+    world.fileStats.push(e.path)
     const abs = norm(e.path)
     const target = real(e.path)
     const isLink = abs in LINKS
@@ -58,6 +59,8 @@ function fakeWorld(on: On): World {
     return { value: { kind: 'file' as const, size: text.length, mtimeMs: 1791255799123.456, isLink, realPath: target } }
   })
   on('fs.list', ($, e) => {
+    world.fileLists.push(e.path)
+    if (world.states !== undefined && e.path.endsWith('/cache/state')) return { value: world.states.map(f => ({ ...f, kind: 'file' as const, size: 1, isLink: false })) }
     if (e.path.startsWith('/home/me/.claude/ide-mod/')) {
       return { value: [...world.written.keys()].filter(k => k.startsWith(`${e.path}/`)).map(k => ({ name: k.slice(e.path.length + 1), kind: 'file' as const, size: 0, mtimeMs: 0, isLink: false })) }
     }
@@ -72,6 +75,8 @@ function fakeWorld(on: On): World {
     }
   })
   on('fs.read', ($, e) => {
+    const given = world.onRead?.(e.path)
+    if (given !== undefined) return { value: given }
     // 워커 소식 파일: 이 테스트 엔진에 쓴 것을 그대로 읽는다
     if (e.path.startsWith('/home/me/.claude/ide-mod/')) {
       const saved = world.written.get(e.path)
@@ -83,6 +88,8 @@ function fakeWorld(on: On): World {
     if (text === undefined) throw new Error('ENOENT')
     return { value: text }
   })
+  on('ui.status', () => ({ value: undefined }) as never)
+  on('ui.close', () => ({ value: undefined }) as never)
   on('ui.open', () => {
     world.opened += 1
     return { value: { isPlaced: true as const } }
@@ -94,7 +101,7 @@ function fakeWorld(on: On): World {
     return String(e.tool) === 'Write' && (e as unknown as { content?: string }).content === 'DENY' ? { deny: 'no' } : ({ result: 'ok' } as never)
   })
   on('session.root', () => ({ value: ROOT }))
-  on('fs.exists', ($, e) => ({ value: world.noTranscript !== true && e.path === `/home/me/projects/${ROOT.replace(/[^a-zA-Z0-9]/g, '-')}/test-session.jsonl` }))
+  on('fs.exists', ($, e) => ({ value: world.written.has(e.path) || world.noTranscript !== true && e.path === `/home/me/projects/${ROOT.replace(/[^a-zA-Z0-9]/g, '-')}/test-session.jsonl` }))
   on('session.send', ($, e) => {
     world.sent.push({ to: e.to, text: e.text })
     return { isDelivered: true as const }
@@ -134,7 +141,7 @@ function fakeWorld(on: On): World {
     const { Box } = $.ui.resolve(e)
     return <Box />
   })
-  on('session.id', () => ({ value: 'test-session' }))
+  on('session.id', () => ({ value: world.sessionId ?? 'test-session' }))
   on('store.get', ($, e) => ({ value: world.store.get(String((e as unknown as { key: string }).key)) }) as never)
   on('store.set', ($, e) => {
     const { key, value } = e as unknown as { key: string; value: unknown }
@@ -152,7 +159,7 @@ function fakeWorld(on: On): World {
 }
 
 /** 사람이 입력창에서 보낸 요청: prompt.submit(composer) 뒤에 그 턴이 시작된다 */
-async function ask($: Parameters<Parameters<typeof test>[1]>[0], text: string, turnId: string) {
+async function ask($: Parameters<TestBody>[0], text: string, turnId: string) {
   await $.prompt.submit({ text, origin: { kind: 'composer' } } as never)
   await $.turn.start({ text, turnId })
 }
@@ -173,7 +180,7 @@ const props = (bodyColumns: number, bodyRows = 30) => ({
 })
 const PANE = { plugin: 'ide-mod', component: 'Pane', requestId: 'ide-mod' } as const
 const BAND = { plugin: 'ide-mod', component: 'AbovePrompt' } as const
-const bandProps = { hasSurvey: false, isWorking: true, maxRows: 12, bodyColumns: 100, scroll: { offset: 0, bodyRows: 11 }, view: {} }
+const bandProps = { isCollapsed: false, hasSurvey: false, isWorking: true, maxRows: 12, bodyColumns: 100, scroll: { offset: 0, bodyRows: 11 }, view: {} }
 const textOf = (found: { text: string }[]) => found.map(f => f.text).join('\n')
 const spawn = (id: string, description: string, subagentType: string) => ({
   tool_use_id: `tu-${id}`,
@@ -250,8 +257,111 @@ describe('Windows 경로', () => {
   })
 })
 
+describe('파일 뷰어 켜기와 끄기', () => {
+  test('기본값은 꺼짐. 파일 수정도, 직접 열기도 탐색기 작업을 만들지 않는다', async ($, on) => {
+    const world = fakeWorld(on)
+    expect(JSON.stringify(await $.command.run(typed('ide-mod', 'viewer')))).toContain('꺼져')
+    for (const [command, path] of [['open', '/work/doc.hwpx'], ['ide', '/work'], ['ide', '']] as const) {
+      expect(JSON.stringify(await $.command.run(typed(command, path)))).toContain('/ide-mod viewer on')
+    }
+    await $.tool.call({ tool: 'Write', file_path: '/work/src/app.ts', content: 'x' } as never)
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: props(120) })
+    expect(await ui.find({ key: 'ide-tree' })).toBeUndefined()
+    expect(world.opened).toBe(0)
+    expect(world.fileLists).toEqual([])
+    expect(world.fileStats).toEqual([])
+    expect(world.rhwpCalls).toEqual([])
+    await ui.unmount()
+  })
+
+  test('기존 자동 열기와 IDE 링크 설정이 켜져 있어도 외부 앱으로 연다', { options: { auto_open: true } }, async ($, on) => {
+    const world = fakeWorld(on)
+    world.store.set('autoOpen', true)
+    world.store.set('linkOpen', 'ide')
+    const opened: string[] = []
+    world.extraRuns = argv => argv[0] === 'open' ? (opened.push(argv.slice(1).join(' ')), '') : undefined
+    on('session.start', ($, e) => ({ cwd: e.cwd }))
+    on('command.register', () => ({ value: undefined }) as never)
+    mock.clock(on)
+    await $.session.start({ cwd: ROOT, isInteractive: true, surface: 'terminal' })
+    const message = await $.ui.mount({ plugin: 'ide-mod', component: 'AssistantMessage', requestId: 'm-off', surface: 'terminal', props: { text: '`src/app.ts`', isFirstOfReply: true } as never })
+    await message.press({ key: 'links:m-off', link: { href: 'file:///work/src/app.ts' } })
+    expect(opened).toEqual(['/work/src/app.ts'])
+    expect(world.opened).toBe(0)
+    expect(world.store.get('linkOpen')).toBe('ide')
+    await message.unmount()
+  })
+
+  test('한 세션에서만 켜고 끌 수 있고 껐다 켜면 이전 탭이 남지 않는다', async ($, on) => {
+    const world = fakeWorld(on)
+    await $.command.run(typed('ide-mod', 'viewer on'))
+    await $.command.run(typed('open', '/work/src/app.ts'))
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: props(140) })
+    expect(await ui.find({ type: 'Code' })).toBeDefined()
+    await $.command.run(typed('ide-mod', 'viewer off'))
+    expect(await ui.find({ type: 'Code' })).toBeUndefined()
+    const n = world.fileStats.length
+    await $.tool.call({ tool: 'Edit', file_path: '/work/src/app.ts' } as never)
+    expect(world.fileStats.length).toBe(n)
+    await $.command.run(typed('ide-mod', 'viewer on'))
+    await $.command.run(typed('ide-mod', ''))
+    expect(await ui.find({ key: 'tree:/work/src' })).toBeDefined()
+    expect(await ui.find({ type: 'Code' })).toBeUndefined()
+    expect(world.store.has('file_viewer')).toBe(false)
+    await ui.unmount()
+  })
+
+  test('등록한 /ide-mod가 기존 /ide와 같은 설정을 쓰고 편집 추적은 켜진 동안만 한다', { timeoutMs: 20000 }, async ($, on) => {
+    const world = fakeWorld(on)
+    const names: string[] = []
+    on('session.start', ($, e) => ({ cwd: e.cwd }))
+    on('command.register', ($, e) => {
+      names.push(e.name)
+      return { value: e.name } as never
+    })
+    mock.clock(on)
+    await $.session.start({ cwd: ROOT, isInteractive: true, surface: 'terminal' })
+    expect(names.includes('ide-mod')).toBe(true)
+    expect(names.includes('ide')).toBe(false)
+    const writeBatch = async () => {
+      const n = world.fileStats.length
+      for (let i = 0; i < 20; i++) await $.tool.call({ tool: 'Edit', file_path: '/work/src/app.ts' } as never)
+      return world.fileStats.length - n
+    }
+    expect(await writeBatch()).toBe(0)
+    await $.command.run(typed('ide-mod', 'viewer on'))
+    expect(JSON.stringify(await $.command.run(typed('ide', 'viewer')))).toContain('켰어요')
+    expect(await writeBatch()).toBe(20)
+    await $.command.run(typed('ide-mod', 'viewer off'))
+    expect(await writeBatch()).toBe(0)
+  })
+
+  test('문서 변환을 예약하고 바로 끄면 PDF 엔진을 실행하지 않는다', { options: { file_viewer: true } }, async ($, on) => {
+    const world = fakeWorld(on)
+    const clock = mock.clock(on)
+    await $.command.run(typed('open', '/work/notice.pdf'))
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: props(140) })
+    await $.command.run(typed('ide-mod', 'viewer off'))
+    await clock.advance(100)
+    expect(world.scripts.includes('pdf-view.mjs')).toBe(false)
+    await ui.unmount()
+  })
+
+  test('꺼진 상태에서도 요청 기록과 핸드오프를 쓴다', async ($, on) => {
+    const world = fakeWorld(on)
+    await ask($, '실험 결과 정리', 't1')
+    await $.command.run(typed('ide-mod', 'requests'))
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: props(140) })
+    expect(await ui.find({ key: 'ide-requests' })).toBeDefined()
+    expect(await ui.find({ key: 'up' })).toBeUndefined()
+    expect(world.fileLists.includes('/work')).toBe(false)
+    expect(JSON.stringify(await $.command.run(typed('handoff', '')))).toContain('test-session.jsonl')
+    await ui.unmount()
+  })
+})
+
 describe('탐색기', () => {
-  test('트리를 펼쳐 파일을 탭으로 열고, 탭을 오가고 닫는다', async ($, on) => {
+  test('트리를 펼쳐 파일을 탭으로 열고, 탭을 오가고 닫는다', { options: { file_viewer: true } }, async ($, on) => {
     fakeWorld(on)
     await $.command.run(typed('open', '/work'))
 
@@ -278,7 +388,7 @@ describe('탐색기', () => {
     await ui.unmount()
   })
 
-  test('트리 줄을 두 번 누르면 기본 앱(폴더는 Finder)으로 열고, f·g로도 연다', async ($, on) => {
+  test('트리 줄을 두 번 누르면 기본 앱(폴더는 Finder)으로 열고, f·g로도 연다', { options: { file_viewer: true } }, async ($, on) => {
     const runs: string[][] = []
     const world = fakeWorld(on)
     world.extraRuns = argv => {
@@ -308,7 +418,7 @@ describe('탐색기', () => {
     await ui.unmount()
   })
 
-  test('심볼릭 링크 폴더도 펼쳐진다', async ($, on) => {
+  test('심볼릭 링크 폴더도 펼쳐진다', { options: { file_viewer: true } }, async ($, on) => {
     fakeWorld(on)
     await $.command.run(typed('open', '/work'))
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: props(140) })
@@ -317,7 +427,7 @@ describe('탐색기', () => {
     await ui.unmount()
   })
 
-  test('파일 경로로 열면 조상 폴더가 펼쳐지고, 긴 파일은 화면 행만큼만 그린다', async ($, on) => {
+  test('파일 경로로 열면 조상 폴더가 펼쳐지고, 긴 파일은 화면 행만큼만 그린다', { options: { file_viewer: true } }, async ($, on) => {
     fakeWorld(on)
     await $.command.run(typed('open', '/work/src/long.ts'))
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: props(140, 30) })
@@ -330,7 +440,7 @@ describe('탐색기', () => {
     await ui.unmount()
   })
 
-  test('좁은 화면에서는 트리와 파일을 번갈아 보여준다', async ($, on) => {
+  test('좁은 화면에서는 트리와 파일을 번갈아 보여준다', { options: { file_viewer: true } }, async ($, on) => {
     fakeWorld(on)
     await $.command.run(typed('open', '/work'))
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: props(50) })
@@ -342,7 +452,7 @@ describe('탐색기', () => {
     await ui.unmount()
   })
 
-  test('거절된 Write는 고친 파일로 표시하지 않고, 성공한 Edit은 표시한다', async ($, on) => {
+  test('거절된 Write는 고친 파일로 표시하지 않고, 성공한 Edit은 표시한다', { options: { file_viewer: true } }, async ($, on) => {
     fakeWorld(on)
     await $.command.run(typed('open', '/work/src/app.ts'))
     await $.tool.call({ tool: 'Write', file_path: '/work/src/app.ts', content: 'DENY' } as never)
@@ -353,7 +463,7 @@ describe('탐색기', () => {
     await ui.unmount()
   })
 
-  test('없는 경로는 친절하게 거절한다', async ($, on) => {
+  test('없는 경로는 친절하게 거절한다', { options: { file_viewer: true } }, async ($, on) => {
     fakeWorld(on)
     const ran = await $.command.run(typed('open', 'nope.txt'))
     expect(ran.text).toContain('찾을 수 없어요')
@@ -361,7 +471,7 @@ describe('탐색기', () => {
 })
 
 describe('HWP 뷰어 (rhwp)', () => {
-  test('문서 보기로 쪽을 글자 격자 그대로 그리고, 끝까지 내리면 다음 쪽으로 넘어간다', async ($, on) => {
+  test('문서 보기로 쪽을 글자 격자 그대로 그리고, 끝까지 내리면 다음 쪽으로 넘어간다', { options: { file_viewer: true } }, async ($, on) => {
     const world = fakeWorld(on)
     const clock = mock.clock(on)
     await $.command.run(typed('open', '/work/doc.hwpx'))
@@ -383,7 +493,7 @@ describe('HWP 뷰어 (rhwp)', () => {
     await ui.unmount()
   })
 
-  test('그림 보기와 쪽 넘김, 데스크톱은 SVG로 그린다', async ($, on) => {
+  test('그림 보기와 쪽 넘김, 데스크톱은 SVG로 그린다', { options: { file_viewer: true } }, async ($, on) => {
     const world = fakeWorld(on)
     const clock = mock.clock(on)
     await $.command.run(typed('open', '/work/doc.hwpx'))
@@ -412,7 +522,7 @@ describe('HWP 뷰어 (rhwp)', () => {
 })
 
 describe('PDF 뷰어 (pdf.js)', () => {
-  test('PDF는 pdf.js 엔진으로 문서 보기를 그린다', async ($, on) => {
+  test('PDF는 pdf.js 엔진으로 문서 보기를 그린다', { options: { file_viewer: true } }, async ($, on) => {
     const world = fakeWorld(on)
     const clock = mock.clock(on)
     await $.command.run(typed('open', '/work/notice.pdf'))
@@ -426,7 +536,7 @@ describe('PDF 뷰어 (pdf.js)', () => {
     await ui.unmount()
   })
 
-  test('HWP는 rhwp 엔진으로 연다', async ($, on) => {
+  test('HWP는 rhwp 엔진으로 연다', { options: { file_viewer: true } }, async ($, on) => {
     const world = fakeWorld(on)
     const clock = mock.clock(on)
     await $.command.run(typed('open', '/work/doc.hwpx'))
@@ -438,7 +548,7 @@ describe('PDF 뷰어 (pdf.js)', () => {
 })
 
 describe('그림 파일', () => {
-  test('PNG는 base64로 넘기고, 수정 시각에 소수가 있어도 창이 그려진다', async ($, on) => {
+  test('PNG는 base64로 넘기고, 수정 시각에 소수가 있어도 창이 그려진다', { options: { file_viewer: true } }, async ($, on) => {
     fakeWorld(on)
     await $.command.run(typed('open', '/work/pic.png'))
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: props(140) })
@@ -448,7 +558,7 @@ describe('그림 파일', () => {
 })
 
 describe('요청 기록', () => {
-  test('보낸 요청이 쌓이고 끝나면 답 첫 줄과 함께 완료로 바뀐다', async ($, on) => {
+  test('보낸 요청이 쌓이고 끝나면 답 첫 줄과 함께 완료로 바뀐다', { options: { file_viewer: true } }, async ($, on) => {
     const world = fakeWorld(on)
     await ask($, '로그인 버그 고쳐줘', 't1')
     await $.turn.complete({ answer: '고쳤어요. login.ts 42행이 원인', durationMs: 50, isAborted: false, turnId: 't1', reason: 'answer' } as never)
@@ -510,7 +620,7 @@ describe('핸드오프', () => {
     expect(note).not.toContain('task-notification')
   })
 
-  test('보드의 i로 핸드오프 화면을 열고, 세션을 누르면 그 세션에 보낸다', async ($, on) => {
+  test('보드의 i로 핸드오프 화면을 열고, 세션을 누르면 그 세션에 보낸다', { options: { file_viewer: true } }, async ($, on) => {
     const world = fakeWorld(on)
     await ask($, '로그인 버그 고쳐줘', 't1')
     await $.command.run(typed('ide', ''))
@@ -534,9 +644,9 @@ describe('핸드오프', () => {
     expect(text).toContain(`대화 기록: ${ADDR}`)
     expect((await ui.find({ key: 'peer:ed478e' }))?.props.label).toContain('목차작성 · 작업 중')
     await ui.press({ key: 'peer:a33860' })
-    expect(world.sent[0].to).toBe('화목난로 자동 보충 기능 [a33860]')
-    expect(world.sent[0].text).toContain('세션 ID: test-session')
-    expect(world.sent[0].text).toContain('로그인 버그 고쳐줘')
+    expect(world.sent[0]?.to).toBe('화목난로 자동 보충 기능 [a33860]')
+    expect(world.sent[0]?.text).toContain('세션 ID: test-session')
+    expect(world.sent[0]?.text).toContain('로그인 버그 고쳐줘')
     expect(textOf(await ui.findAll({ type: 'Text' }))).toContain('화목난로 자동 보충 기능에 보냈어요')
     await ui.press({ key: 'handoff-id' })
     expect(world.copied.at(-1)).toBe('test-session')
@@ -557,8 +667,8 @@ describe('핸드오프', () => {
     const world = fakeWorld(on)
     const out = await $.command.run(typed('handoff', '목차작성 3장 검토 부탁'))
     expect(JSON.stringify(out)).toContain('핸드오프를 보냈어요 → 목차작성')
-    expect(world.sent[0].to).toBe('목차작성 [ed478e]')
-    expect(world.sent[0].text).toContain('메모: 3장 검토 부탁')
+    expect(world.sent[0]?.to).toBe('목차작성 [ed478e]')
+    expect(world.sent[0]?.text).toContain('메모: 3장 검토 부탁')
   })
 })
 
@@ -741,7 +851,7 @@ describe('시스템 상태', () => {
     expect(s.swapUsed).toBe(500000 * 1024)
   })
 
-  test('보드 맨 위에 시스템 줄이 뜨고 z로 메모리 많이 쓰는 앱을 펼친다', async ($, on) => {
+  test('보드 맨 위에 시스템 줄이 뜨고 z로 메모리 많이 쓰는 앱을 펼친다', { options: { file_viewer: true } }, async ($, on) => {
     fakeWorld(on)
     const clock = mock.clock(on)
     await $.command.run(typed('ide', ''))
@@ -899,6 +1009,143 @@ describe('캐시 유지', () => {
   })
 })
 
+describe('캐시 유지를 밖에서 다루기', () => {
+  const SID = '11111111-2222-4333-8444-555555555555'
+  const DIR = '/home/me/.claude/ide-mod/cache'
+  const STATE = `${DIR}/state/${SID}.json`
+  /** 5분 수명의 세션 하나. forks 는 가짜 유지 요청 */
+  function warmWorld(on: On, input = 400_000) {
+    const world = fakeWorld(on)
+    world.env = { IDE_MOD_CACHE_DIR: undefined }
+    world.herdrPane = 'w1:p2'
+    world.sessionId = SID
+    const clock = mock.clock(on)
+    const forks: number[] = []
+    on('model.fork', () => {
+      forks.push(1)
+      return { value: { isAnswered: true, text: 'ok', usage: { input_tokens: 5, output_tokens: 2, cache_read_input_tokens: input, cache_creation_input_tokens: 0 } } } as never
+    })
+    on('session.usage', () => ({ value: { startedAt: 0, rateLimits: [], context: { window: 1_000_000, tokens: input, percent: 40 } } }) as never)
+    on('turn.step', async function* () {
+      yield { kind: 'stop', stopReason: 'end_turn', usage: { model: 'm', input_tokens: 10, cache_read_input_tokens: input - 10, cache_creation_input_tokens: 0, output_tokens: 300 }, ref: 1 } as never
+      return { turnId: 't1', index: 0, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
+    })
+    const control = (v: unknown) => world.written.set(`${DIR}/control.json`, typeof v === 'string' ? v : JSON.stringify(v))
+    const state = () => JSON.parse(world.written.get(STATE) ?? 'null') as Record<string, unknown> | null
+    return { world, clock, forks, control, state }
+  }
+
+  test('앞서는 순서: 그 세션 값 → 전부 → /cache keep 값', () => {
+    const c = (v: unknown) => parseCacheControl(JSON.stringify(v))
+    expect(cacheSettingOf(c({ v: 1, all: 'off', sessions: { [SID]: 'on' } }), SID, 90)).toEqual({ on: true, source: 'session', minutes: 90 })
+    expect(cacheSettingOf(c({ v: 1, all: 'on', sessions: { [SID]: 'off' } }), SID, 90)).toEqual({ on: false, source: 'session', minutes: 0 })
+    expect(cacheSettingOf(c({ v: 1, all: 'off', sessions: { other: 'on' } }), SID, 90)).toEqual({ on: false, source: 'all', minutes: 0 })
+    expect(cacheSettingOf(c({ v: 1, all: null, sessions: {} }), SID, 90)).toEqual({ on: true, source: 'default', minutes: 90 })
+    expect(cacheSettingOf(undefined, SID, 0)).toEqual({ on: false, source: 'default', minutes: 0 })
+  })
+
+  test('on인데 저장된 값이 0이면 기본 120분을 쓴다', () => {
+    expect(cacheSettingOf({ all: 'on' }, SID, 0)).toEqual({ on: true, source: 'all', minutes: 120 })
+    expect(cacheSettingOf({ sessions: { [SID]: 'on' } }, SID, 0)).toEqual({ on: true, source: 'session', minutes: 120 })
+  })
+
+  test('깨진 파일·모르는 판·이상한 값이면 지금과 똑같다', () => {
+    for (const bad of ['', '{', 'null', '[]', '3', '{"all":"off"}', '{"v":2,"all":"off"}']) expect(cacheSettingOf(parseCacheControl(bad), SID, 120)).toEqual({ on: true, source: 'default', minutes: 120 })
+    for (const odd of [{ all: 'OFF', sessions: 7 }, { all: false, sessions: null }, { all: {}, sessions: { [SID]: 'maybe' } }, { sessions: [] }]) expect(cacheSettingOf(odd, SID, 120)).toEqual({ on: true, source: 'default', minutes: 120 })
+    expect(cacheSettingOf({ sessions: {} }, 'constructor', 120).source).toBe('default')
+  })
+
+  test('조종 파일을 따라 켜지고 꺼지며, 상태 파일은 바뀔 때만 쓴다', async ($, on) => {
+    const { world, clock, forks, control, state } = warmWorld(on)
+    control('{ 깨짐')
+    const band = await $.ui.mount({ ...BAND, surface: 'terminal', props: bandProps })
+    for await (const c of $.turn.step({ turnId: 't1', index: 0, model: 'm', messageCount: 1 })) void c
+    await clock.advance(30_000)
+    expect(state()).toMatchObject({ v: 1, agent: 'claude', canWarm: true, sessionId: SID, pane: 'w1:p2', on: true, source: 'default', keepMinutes: 120, ttlMs: 300_000, estimated: true, tokens: 400_000, pings: 0 })
+    expect(Object.keys(state()!).sort()).toEqual(['agent', 'at', 'canWarm', 'estimated', 'expiresAt', 'keepMinutes', 'on', 'pane', 'pings', 'sessionId', 'source', 'tokens', 'ttlMs', 'v'])
+    const first = world.written.get(STATE)
+    await clock.advance(60_000)
+    expect(world.written.get(STATE)).toBe(first)
+    control({ v: 1, all: 'off', sessions: {} })
+    await clock.advance(30_000)
+    expect(state()).toMatchObject({ on: false, source: 'all', keepMinutes: 0 })
+    await clock.advance(150_000)
+    expect(forks.length).toBe(0)
+    expect(JSON.stringify(await $.command.run(typed('cache', '')))).toContain('꺼짐 · 전부에 정한 값')
+    expect(JSON.stringify(await $.command.run(typed('cache', 'keep 90m')))).toContain('이 세션은 지금 꺼져')
+    control({ v: 1, all: 'off', sessions: { [SID]: 'on' } })
+    expect(JSON.stringify(await $.command.run(typed('cache', '')))).toContain('90분까지 · 이 세션에만 정한 값')
+    world.written.delete(STATE)
+    await clock.advance(30_000)
+    expect(state()).toMatchObject({ on: true, source: 'session', keepMinutes: 90 })
+    await band.unmount()
+  })
+
+  test('켜 두면 데우고, 보내기 직전에 꺼지면 요청은 0번', async ($, on) => {
+    const { world, clock, forks, state } = warmWorld(on)
+    // 데울 때가 된 회차에서, 두 번째로 읽을 때부터 꺼져 있다
+    let isArmed = false
+    let reads = 0
+    world.onRead = path => {
+      if (path !== `${DIR}/control.json`) return undefined
+      // 한 회차에 읽는 순서: 상태 적기 → 데울지 보기 → 보내기 직전
+      const isLast = isArmed && ++reads % 3 === 0
+      return JSON.stringify({ v: 1, all: isLast ? 'off' : 'on' })
+    }
+    const band = await $.ui.mount({ ...BAND, surface: 'terminal', props: bandProps })
+    for await (const c of $.turn.step({ turnId: 't1', index: 0, model: 'm', messageCount: 1 })) void c
+    await clock.advance(240_000 - 30_000)
+    expect(forks.length).toBe(0)
+    isArmed = true
+    await clock.advance(30_000)
+    expect(reads).toBe(3)
+    expect(forks.length).toBe(0)
+    isArmed = false
+    await clock.advance(30_000)
+    expect(forks.length).toBe(1)
+    expect(state()).toMatchObject({ on: true, source: 'all', pings: 1 })
+    await band.unmount()
+  })
+
+  test('Codex·agy는 1분마다 다른 프로그램에 맡기고, 막 돌았으면 부르지 않는다', async ($, on) => {
+    const { world, clock } = warmWorld(on)
+    const runs: string[][] = []
+    world.extraRuns = argv => {
+      if (!String(argv[1]).endsWith('/bin/cache-tick.mjs')) return undefined
+      runs.push(argv)
+      return ''
+    }
+    const band = await $.ui.mount({ ...BAND, surface: 'terminal', props: bandProps })
+    await clock.advance(59_000)
+    expect(runs.length).toBe(0)
+    await clock.advance(1_000)
+    expect(runs.map(r => [r[0], r[2]])).toEqual([['node', '--detach']])
+    // 캔버스나 다른 세션이 20초 전에 돌렸다
+    world.written.set(`${DIR}/tick.json`, JSON.stringify({ v: 1, at: clock.now() + 40_000 }))
+    await clock.advance(60_000)
+    expect(runs.length).toBe(1)
+    await clock.advance(60_000)
+    expect(runs.length).toBe(2)
+    await band.unmount()
+  })
+
+  test('30일 지난 상태 파일만 지운다', async ($, on) => {
+    const { world, clock } = warmWorld(on)
+    const OLD = '99999999-2222-4333-8444-555555555555'
+    const runs: string[][] = []
+    const now = clock.now()
+    world.states = [[`${OLD}.json`, 31], [`${SID}.json`, 29], ['남의 것.json', 99]].map(([name, days]) => ({ name: String(name), mtimeMs: now - Number(days) * 86_400_000 }))
+    world.extraRuns = argv => {
+      if (argv[0] === 'rm') runs.push(argv)
+      return argv[0] === 'rm' ? '' : undefined
+    }
+    const band = await $.ui.mount({ ...BAND, surface: 'terminal', props: bandProps })
+    await clock.advance(1000)
+    expect(runs).toEqual([['rm', '-f', '--', `${DIR}/state/${OLD}.json`]])
+    await band.unmount()
+  })
+})
+
 describe('도트 게이지', () => {
   test('점자 칸을 왼쪽부터 채우고, 빈 칸은 바닥 점', () => {
     const chars = (pct: number, kind: GaugeKind = 'use') => String.fromCodePoint(...dotGauge(pct, kind).map(c => c[0]))
@@ -914,7 +1161,7 @@ describe('도트 게이지', () => {
     const groups = lineGroups({ claude: [{ label: '5시간', pct: 3 }, { label: '주간', pct: 95 }], codex: [{ label: '주간', pct: 78 }], agy: [{ group: 'Gemini', windows: [{ label: '5시간', pct: 5 }] }], at: {}, errors: {} }, { readTokens: 0, inputTokens: 0, context: 4, cacheHit: 76, tokPerSec: 114 })
     expect(fitLine(groups, 300).flat().every(Boolean)).toBe(true)
     const narrow = fitLine(groups, 100)
-    expect(narrow[0].every(Boolean)).toBe(true)
+    expect(narrow[0]?.every(Boolean)).toBe(true)
     expect(narrow.at(-1)?.[0]).toBe(false)
     expect(normLayout('compact')).toBe('line')
     expect(normLayout('full')).toBe('rows')
@@ -934,7 +1181,7 @@ describe('세션 시작 때 열기', () => {
 })
 
 describe('데스크톱 앱', () => {
-  test('isInteractive가 false로 와도(데스크톱·SDK) 창이 그려지면 타이머가 돈다', async ($, on) => {
+  test('isInteractive가 false로 와도(데스크톱·SDK) 창이 그려지면 타이머가 돈다', { options: { file_viewer: true } }, async ($, on) => {
     const world = fakeWorld(on)
     const clock = mock.clock(on)
     const runs = () => world.rhwpCalls.length + world.scripts.length
@@ -954,7 +1201,7 @@ describe('데스크톱 앱', () => {
 })
 
 describe('지난 세션 요청', () => {
-  test('같은 폴더에서 연 지난 세션의 요청이 요청 기록에 함께 나온다 (다른 폴더 것은 빼고)', async ($, on) => {
+  test('같은 폴더에서 연 지난 세션의 요청이 요청 기록에 함께 나온다 (다른 폴더 것은 빼고)', { options: { file_viewer: true } }, async ($, on) => {
     const world = fakeWorld(on)
     const clock = mock.clock(on)
     world.store.set('requests:old-session-1', { updatedAt: 1000, root: ROOT, items: [{ n: 1, text: '어제 보낸 요청', at: 1000, status: 'done', answer: '' }] })
@@ -983,7 +1230,7 @@ describe('지난 세션 요청', () => {
 })
 
 describe('작업 진행', () => {
-  test('TaskCreate·TaskUpdate로 적은 할 일을 창 맨 아래 진행률과 목록으로 보여 준다', async ($, on) => {
+  test('TaskCreate·TaskUpdate로 적은 할 일을 창 맨 아래 진행률과 목록으로 보여 준다', { options: { file_viewer: true } }, async ($, on) => {
     fakeWorld(on)
     await $.command.run(typed('open', '/work'))
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: props(140, 40) })
@@ -1007,7 +1254,7 @@ describe('작업 진행', () => {
     await ui.unmount()
   })
 
-  test('기본은 이 세션이 끝나면 바로 "세션 이름. 답 요약"을 읽고, d로 읽기→전부 끝나면 소리→끔', async ($, on) => {
+  test('기본은 이 세션이 끝나면 바로 "세션 이름. 답 요약"을 읽고, d로 읽기→전부 끝나면 소리→끔', { options: { file_viewer: true } }, async ($, on) => {
     const world = fakeWorld(on)
     // v0.24까지의 저장값(alert: sound)은 읽지 않는다: 새 기본값 voice가 한 번 적용된다
     world.store.set('alert', 'sound')
@@ -1089,7 +1336,7 @@ describe('작업 진행', () => {
     await ui.unmount()
   })
 
-  test('세션 길이: 메인 usage·첫 안내·10만 간격·2배·off와 요청 조건', async ($, on) => {
+  test('세션 길이: 메인 usage·첫 안내·10만 간격·2배·off와 요청 조건', { options: { file_viewer: true } }, async ($, on) => {
     const world = fakeWorld(on)
     let tokens = 199_999
     on('turn.step', async function* () {
@@ -1123,7 +1370,7 @@ describe('작업 진행', () => {
     expect((await submit()).length).toBe(1)
     tokens = 400_000
     await step()
-    expect((await submit())[0]).toContain('이번에는 주제와 상관없이 새 세션을 제안하세요.')
+    expect((await submit())[0]).toContain('이번에는 주제와 상관없이 새 세션을 직접 여세요.')
     expect(JSON.stringify(await $.command.run(typed('session-length', 'off')))).toContain('꺼짐')
     tokens = 500_000
     await step()
@@ -1143,7 +1390,7 @@ describe('작업 진행', () => {
     await ui.unmount()
   })
 
-  test('예상 소요시간: 요청에 안내를 붙이고, 안 적으면 다시 적게 하고, 넘기면 새 예상을 적게 한다', async ($, on) => {
+  test('예상 소요시간: 요청에 안내를 붙이고, 안 적으면 다시 적게 하고, 넘기면 새 예상을 적게 한다', { options: { file_viewer: true }, timeoutMs: 20000 }, async ($, on) => {
     const world = fakeWorld(on)
     const clock = mock.clock(on)
     on('tool.check', ($, e) => ({ decision: String(e.tool) === 'Bash' ? 'ask' : 'allow' }) as never)
@@ -1306,7 +1553,7 @@ describe('작업 진행', () => {
     expect(pathOfHref('https://x.dev')).toBe(undefined)
   })
 
-  test('답변의 경로 링크를 누르면 IDE 창에서 그 파일이 열린다', async ($, on) => {
+  test('답변의 경로 링크를 누르면 IDE 창에서 그 파일이 열린다', { options: { file_viewer: true } }, async ($, on) => {
     fakeWorld(on)
     // 데스크톱은 링크를 제 손으로 열어서 엔진 그림 그대로
     const desk = await $.ui.mount({ plugin: 'ide-mod', component: 'AssistantMessage', requestId: 'm1', surface: 'desktop', props: { text: '`src/app.ts` 를 고쳤어요', isFirstOfReply: true } as never })
@@ -1342,7 +1589,7 @@ describe('작업 진행', () => {
     await ui.unmount()
   })
 
-  test('허더 안에서는 경로를 누르면 기본 앱으로, 📂는 늘 Finder에서 골라 보인다 (/ide links로 바꾼다)', async ($, on) => {
+  test('허더 안에서는 경로를 누르면 기본 앱으로, 📂는 늘 Finder에서 골라 보인다 (/ide links로 바꾼다)', { options: { file_viewer: true } }, async ($, on) => {
     const world = fakeWorld(on)
     world.herdrPane = 'w2:p3'
     const opened: string[] = []
@@ -1382,7 +1629,7 @@ describe('작업 진행', () => {
     expect(parseEstimate('15분 전에 고친 것')).toBeUndefined()
   })
 
-  test('데스크톱에서는 버튼 줄을 한 행에 가두지 않고 감싼다', async ($, on) => {
+  test('데스크톱에서는 버튼 줄을 한 행에 가두지 않고 감싼다', { options: { file_viewer: true } }, async ($, on) => {
     fakeWorld(on)
     await $.command.run(typed('open', '/work'))
     const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: props(60) })
@@ -1424,7 +1671,7 @@ describe('요청 기록 거르기', () => {
     expect(isMachineText('<task-notification>done</task-notification>')).toBe(true)
   })
 
-  test('작업 알림으로 시작한 턴은 요청으로 적지 않고 메인 작업 줄도 그대로 둔다', async ($, on) => {
+  test('작업 알림으로 시작한 턴은 요청으로 적지 않고 메인 작업 줄도 그대로 둔다', { options: { file_viewer: true } }, async ($, on) => {
     const world = fakeWorld(on)
     await ask($, '로그인 버그 고쳐줘', 't1')
     await $.turn.start({ text: '<task-notification>Agent "Explore" finished</task-notification>', turnId: 't2' })
@@ -1621,7 +1868,7 @@ describe('허더 세션 (/panes)', () => {
     await ui.unmount()
   })
 
-  test('허더 밖에서는 툴바에 허더 세션 단추가 없다', async ($, on) => {
+  test('허더 밖에서는 툴바에 허더 세션 단추가 없다', { options: { file_viewer: true } }, async ($, on) => {
     fakeWorld(on)
     await $.command.run(typed('open', '/work'))
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: props(140) })
@@ -1632,7 +1879,7 @@ describe('허더 세션 (/panes)', () => {
 })
 
 describe('IDE 창 머리', () => {
-  test('시스템 줄과 이 세션 줄만 그리고 에이전트 트리는 그리지 않는다', async ($, on) => {
+  test('시스템 줄과 이 세션 줄만 그리고 에이전트 트리는 그리지 않는다', { options: { file_viewer: true } }, async ($, on) => {
     fakeWorld(on)
     on('agent.spawn', () => ({ model: 'claude-haiku-4-5-20251001', agentId: 'sub-1' }))
     await ask($, '로그인 버그 고쳐줘', 't1')
@@ -1831,5 +2078,25 @@ describe('작업반장·워커 알림', () => {
     await $.turn.complete({ answer: '답했어요.', durationMs: 3_000, isAborted: false, turnId: 't2', reason: 'answer' } as never)
     expect(got.played).toEqual(['sounds/done.wav'])
     expect(got.banners.at(-1)?.title).toBe('모드에 대해 · 끝났어요')
+  })
+})
+
+describe('Herdr 덱 제목', () => {
+  test('요청만 세 단어로 전달하고 짧은 후속 답은 제목을 유지한다', async ($, on) => {
+    const world = fakeWorld(on)
+    world.herdrPane = 'w1:pB'
+    world.env = { HERDR_BIN_PATH: '/bin/herdr' }
+    const reports: string[][] = []
+    world.extraRuns = argv => {
+      if (argv[2] !== 'report-metadata') return undefined
+      reports.push(argv)
+      return '{}'
+    }
+    await $.prompt.submit({ text: '로그인 오류를 고쳐줘', origin: { kind: 'composer' } } as never)
+    await $.prompt.submit({ text: '네 계속해줘', origin: { kind: 'composer' } } as never)
+    expect(reports).toHaveLength(1)
+    expect(reports[0]?.slice(0, 4)).toEqual(['/bin/herdr', 'pane', 'report-metadata', 'w1:pB'])
+    expect(reports[0]).toContain('ide_task=로그인 오류 수정')
+    expect(reports[0]).not.toContain('--title')
   })
 })

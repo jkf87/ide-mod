@@ -1,5 +1,6 @@
+import { titleArgs } from '../session-title/title.mjs'
 import { atom, read, update } from 'claude-code'
-import type { Color, EngineInterface, ModelUsage, On, Register, RenderElement, RenderInput, RenderSurface } from 'claude-code'
+import type { Color, CommandRunInput, EngineInterface, ModelUsage, On, Register, RenderElement, RenderInput, RenderSurface } from 'claude-code'
 
 import type { Caption, GateCheck, HerdrPane, GateResult, GitInfo, LimitWindow, LimitsSnapshot, PeerRow, RequestItem, SessionPerf, ShareState, SysStat, ViewMode } from '../types'
 import { SHARE_PROMPT, artifactUrlOf, gitInfoFrom, gitNotes, handoffFromText, handoffPage, receivePrompt, savedPathOf, shareDoc, stringsIn } from './share'
@@ -13,6 +14,11 @@ const tickAtom = atom({ plugin: 'ide-mod', key: 'tick' } as const, 0)
 let timersStarted = false
 let autoOpenDefault = false
 let isAutoOpenPending = false
+// /ide-mod viewer changes this session only. A new session starts from userConfig.
+let viewerEnabled = false
+let viewerGeneration = 0
+let sysTimer: { cancel(): void } | undefined
+const VIEWER_OFF = '파일 뷰어가 꺼져 있어요. 이 세션에서만 켜려면 /ide-mod viewer on을 입력하세요.'
 /** IDE 창이 마지막으로 그려진 시각: 창이 열려 있을 때만 시스템 줄을 읽는다 */
 let lastDrawnAt = 0
 
@@ -36,8 +42,9 @@ function startTimers($: EngineInterface) {
   timersStarted = true
   // v0.24까지 서브에이전트가 돌 때 띄우던 상태줄이 재로드 뒤에 남지 않게 한 번 지운다
   void Promise.resolve().then(() => $.ui.status(undefined)).catch(() => undefined)
-  $.clock.every(30_000, () => void keepCacheWarm($).catch(() => undefined))
-  $.clock.every(SYS_EVERY_MS, () => void refreshSys($).catch(() => undefined))
+  $.clock.every(30_000, () => void reportCache($).catch(() => undefined).then(() => keepCacheWarm($)).catch(() => undefined))
+  void Promise.resolve().then(() => reportCache($)).then(() => tidyCacheStates($)).catch(() => undefined)
+  $.clock.every(60_000, () => void tickOthers($).catch(() => undefined))
   $.clock.every(30_000, () => void refreshLimits($).catch(() => undefined))
   $.clock.every(WORKER_EVERY_MS, () => void refreshWorkerTree($).catch(() => undefined))
   // 메인이 일하는 동안 "예상 N분 · M분째"와 자막의 걸린 시간을 다시 그린다
@@ -164,7 +171,7 @@ export function parseSysStat(out: string, at = Date.now()): SysStat | undefined 
   const byName = new Map<string, number>()
   for (const line of part('ps').split('\n')) {
     const m = line.trim().match(/^(\d+)\s+(.+)$/)
-    if (!m) continue
+    if (!m?.[2]) continue
     // 앱 번들 안의 도우미는 앱 이름으로 묶는다 (Google Chrome Helper (Renderer) → Google Chrome)
     const app = m[2].match(/\/([^/]+)\.app\//)?.[1] ?? m[2].split('/').pop() ?? m[2]
     byName.set(app, (byName.get(app) ?? 0) + Number(m[1]) * 1024)
@@ -205,6 +212,13 @@ const bar = (ratio: number, width = 8) => {
 /** IDE 창 맨 위 시스템 줄 (+ z로 펼치는 메모리 많이 쓰는 앱 줄) */
 async function drawSys($: EngineInterface, e: RenderInput<'Pane'>): Promise<RenderElement[]> {
   const { Box, Text, Button } = $.ui.resolve(e)
+  // Sessions that only show the prompt band never need the IDE's system poller.
+  sysTimer ??= $.clock.every(SYS_EVERY_MS, () => {
+    if (Date.now() - lastDrawnAt > 30_000) {
+      sysTimer?.cancel()
+      sysTimer = undefined
+    } else void refreshSys($).catch(() => undefined)
+  })
   const stat = await read($, sysAtom)
   const showProcs = await read($, showProcsAtom)
   if (stat === null) {
@@ -339,9 +353,11 @@ const base64Head = (text: string, count: number) => {
   return out
 }
 async function pngData($: EngineInterface, path: string, key: string) {
+  const generation = viewerGeneration
   const hit = pngCache.get(path)
   if (hit?.key === key) return hit.base64
   const { base64 } = await $.fs.read(path, { as: 'bytes' })
+  if (!viewerEnabled || generation !== viewerGeneration) return undefined
   if ((base64.length * 3) / 4 > PNG_INLINE_MAX) return undefined
   // PNG 서명과 IHDR가 없으면 엔진이 창 전체를 거절하므로 미리 걸러낸다
   const head = base64Head(base64, 16)
@@ -450,8 +466,11 @@ const remember = (path: string, entry: { mtimeMs: number; size: number; lines: s
 
 /** 파일을 탭으로 열고, 트리에서 보이도록 조상 폴더를 펼친다 */
 async function openFile($: EngineInterface, raw: string) {
+  if (!viewerEnabled) return
+  const generation = viewerGeneration
   const path = (await $.fs.stat(raw, { resolve: true }).catch(() => undefined))?.realPath ?? raw
   const root = (await read($, rootAtom)) || (await $.session.cwd())
+  if (!viewerEnabled || generation !== viewerGeneration) return
   if (!isInside(path, root)) {
     await update($, rootAtom, () => parentOf(path))
     await update($, treeOffsetAtom, () => 0)
@@ -460,6 +479,7 @@ async function openFile($: EngineInterface, raw: string) {
     for (let dir = parentOf(path); isInside(dir, root) && dir !== root; dir = parentOf(dir)) ancestors.push(dir)
     await update($, expandedAtom, list => [...new Set([...list, ...ancestors])])
   }
+  if (!viewerEnabled || generation !== viewerGeneration) return
   await update($, tabsAtom, list => {
     if (list.includes(path)) return list
     const next = [...list, path]
@@ -497,6 +517,7 @@ const DOUBLE_PRESS_MS = 1200
 let lastTreePress = { path: '', at: 0 }
 
 async function pressTreeRow($: EngineInterface, row: TreeRow) {
+  if (!viewerEnabled) return
   const now = Date.now()
   const gap = lastTreePress.path === row.path ? now - lastTreePress.at : -1
   const isDouble = gap >= 0 && gap < DOUBLE_PRESS_MS
@@ -569,10 +590,13 @@ async function openOnce($: EngineInterface, path: string, reveal: boolean) {
 }
 
 async function buildTree($: EngineInterface, root: string, expanded: Set<string>) {
+  const generation = viewerGeneration
   const rows: TreeRow[] = []
   let isCut = false
   const walk = async (dir: string, real: string, depth: number) => {
+    if (!viewerEnabled || generation !== viewerGeneration) return
     const entries = await $.fs.list(dir).catch(() => [])
+    if (!viewerEnabled || generation !== viewerGeneration) return
     const items = await Promise.all(
       entries
         .filter(entry => !SKIP_NAMES.has(entry.name))
@@ -604,14 +628,19 @@ async function buildTree($: EngineInterface, root: string, expanded: Set<string>
 
 async function treeRows($: EngineInterface, root: string, expanded: string[], rev: number) {
   const key = JSON.stringify([root, [...expanded].sort(), rev, treeEpoch])
-  if (treeCache?.key !== key) treeCache = { key, ...(await buildTree($, root, new Set(expanded))) }
-  return treeCache
+  if (treeCache?.key === key) return treeCache
+  const generation = viewerGeneration
+  const tree = { key, ...(await buildTree($, root, new Set(expanded))) }
+  if (viewerEnabled && generation === viewerGeneration) treeCache = tree
+  return tree
 }
 
 async function readLines($: EngineInterface, path: string, mtimeMs: number, size: number) {
   const cached = fileCache.get(path)
   if (cached !== undefined && cached.mtimeMs === mtimeMs && cached.size === size) return cached.lines
+  const generation = viewerGeneration
   const raw = await $.fs.read(path)
+  if (!viewerEnabled || generation !== viewerGeneration) return undefined
   if (raw.slice(0, 8000).includes('\u0000')) return undefined
   const lines = cleanText(raw).split('\n')
   if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop()
@@ -621,8 +650,11 @@ async function readLines($: EngineInterface, path: string, mtimeMs: number, size
 
 /** /open, /ide가 부른다: 경로를 열고 창을 띄운다 */
 async function openIde($: EngineInterface, args: string) {
+  if (!viewerEnabled) return VIEWER_OFF
+  const generation = viewerGeneration
   if (args.trim() !== '') {
     const resolved = await resolvePath($, args)
+    if (!viewerEnabled || generation !== viewerGeneration) return VIEWER_OFF
     if ('error' in resolved) return resolved.error
     if (resolved.isDir) {
       await update($, rootAtom, () => resolved.path)
@@ -632,6 +664,8 @@ async function openIde($: EngineInterface, args: string) {
       await openFile($, resolved.path)
     }
   }
+  if (!viewerEnabled || generation !== viewerGeneration) return VIEWER_OFF
+  await update($, leftModeAtom, () => 'files')
   await $.ui.open({ id: PANE, title: 'IDE', focus: true, rows: 36, columns: 150 })
   const root = (await read($, rootAtom)) || (await $.session.cwd())
   return `IDE를 열었어요: ${root}`
@@ -639,11 +673,12 @@ async function openIde($: EngineInterface, args: string) {
 
 /** Claude가 파일을 고치면 트리에 표시하고, 열려 있는 탭은 다시 읽는다 (거절·실패한 호출은 빼고) */
 async function noteEdit($: EngineInterface, tool: string, input: Record<string, unknown>, ran: { deny?: string; isError?: true }) {
+  const generation = viewerGeneration
   if (!EDIT_TOOLS.includes(tool) || ran.deny !== undefined || ran.isError === true) return
   const touched = typeof input.file_path === 'string' ? input.file_path : typeof input.notebook_path === 'string' ? input.notebook_path : undefined
   if (touched === undefined) return
   const real = (await $.fs.stat(touched, { resolve: true }).catch(() => undefined))?.realPath
-  if (real === undefined) return
+  if (real === undefined || !viewerEnabled || generation !== viewerGeneration) return
   fileCache.delete(real)
   treeEpoch += 1
   await update($, touchedAtom, list => (list.includes(real) ? list : [...list, real].slice(-300)))
@@ -655,8 +690,9 @@ function registerExplorerScroll(on: On) {
   // 이 창 안에서 움직일 게 없으면(끝에 닿음·머리줄 위·빈 칸) 휠을 엔진에 돌려준다. 삼키면 데스크톱 앱에서
   // 대화를 올렸다가 내릴 때 창이 포인터 밑에 오는 순간 대화가 더 안 내려간다.
   on('ui.scroll', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+    if (!viewerEnabled && layout.leftMode === 'files') return next(e)
     const moved = await scrollExplorer($, e).catch(() => false)
-    await noteScroll($, e, moved).catch(() => undefined)
+    if (viewerEnabled) await noteScroll($, e, moved).catch(() => undefined)
     return moved ? {} : next(e)
   }).catch(($, e, next) => next(e))
 }
@@ -725,6 +761,7 @@ async function noteScroll($: EngineInterface, e: { by: number; offset: number; b
   scrollLogTimer = true
   $.clock.after(500, () => {
     scrollLogTimer = false
+    if (!viewerEnabled || !scrollLog.length) return
     void (async () => {
       const home = (await homeDir($)) ?? ''
       if (home !== '') await $.fs.write(`${home}/.cache/ide-mod/scroll.log`, scrollLog.join('\n') + '\n')
@@ -800,12 +837,14 @@ const TASK_ROWS = 5
 const pressLog: string[] = []
 let pressLogTimer = false
 function notePress($: EngineInterface, line: string) {
+  if (!viewerEnabled) return
   pressLog.push(`${new Date().toISOString().slice(11, 23)} ${line}`)
   pressLog.splice(0, Math.max(0, pressLog.length - 60))
   if (pressLogTimer) return
   pressLogTimer = true
   $.clock.after(300, () => {
     pressLogTimer = false
+    if (!viewerEnabled || !pressLog.length) return
     void (async () => {
       const home = (await homeDir($)) ?? ''
       if (home !== '') await $.fs.write(`${home}/.cache/ide-mod/press.log`, pressLog.join('\n') + '\n')
@@ -826,7 +865,8 @@ async function drawExplorer($: EngineInterface, e: RenderInput<'Pane'>, width: n
   const isTreeHidden = await read($, treeHiddenAtom)
   const pickedDir = await read($, pickedDirAtom)
   const rev = await read($, revAtom)
-  const leftMode = await read($, leftModeAtom)
+  const modeInPane = await read($, leftModeAtom)
+  const leftMode = !viewerEnabled && modeInPane === 'files' ? 'requests' : modeInPane
   const isHerdr = (await herdrPaneId($)) !== ''
   const requests = await read($, requestsAtom)
   // 같은 폴더의 지난 세션 요청이 앞에, 이번 세션 요청이 뒤에
@@ -880,16 +920,16 @@ async function drawExplorer($: EngineInterface, e: RenderInput<'Pane'>, width: n
         key="left-mode"
         plain
         hotkey="q"
-        label={isFiles ? `요청 기록 ${history.length}` : '파일 트리'}
+        label={isFiles || !viewerEnabled ? `요청 기록 ${history.length}` : '파일 트리'}
         onPress={() =>
           void (async () => {
-            await update($, leftModeAtom, m => (m === 'files' ? 'requests' : 'files'))
+            await update($, leftModeAtom, m => (!viewerEnabled || m === 'files' ? 'requests' : 'files'))
             await update($, treeHiddenAtom, () => false)
             isPastRequested = false // 열 때마다 지난 세션·agy 요청을 다시 읽는다
           })()
         }
       />
-      <Button
+      {viewerEnabled && <Button
         key="up"
         plain
         hotkey="u"
@@ -901,7 +941,7 @@ async function drawExplorer($: EngineInterface, e: RenderInput<'Pane'>, width: n
             await update($, treeOffsetAtom, () => 0)
           })()
         }
-      />
+      />}
       <Button
         key="reload"
         plain
@@ -910,6 +950,10 @@ async function drawExplorer($: EngineInterface, e: RenderInput<'Pane'>, width: n
         onPress={() => {
           if (isHandoff) {
             void loadPeers($).catch(() => undefined)
+            return
+          }
+          if (isRequests) {
+            void loadPastRequests($).catch(() => undefined)
             return
           }
           fileCache.clear()
@@ -1029,7 +1073,7 @@ async function drawExplorer($: EngineInterface, e: RenderInput<'Pane'>, width: n
         <Button key="handoff-resume" plain hotkey="e" label="이어서 열기 명령 복사" onPress={() => void $.ui.copy({ text: `cd ${shellQuote(handoff.info.root)} && claude --resume ${handoff.info.id} --fork-session`, surface: e.surface })} />
       )}
       <Button key="handoff-more" plain hotkey="m" label="더 보기" onPress={() => void toggleHandoffDetail($)} />
-      <Button key="left-mode" plain hotkey="q" label="파일 트리" onPress={() => void update($, leftModeAtom, () => 'files')} />
+      <Button key="left-mode" plain hotkey="q" label={viewerEnabled ? '파일 트리' : '요청 기록'} onPress={() => void update($, leftModeAtom, () => viewerEnabled ? 'files' : 'requests')} />
     </Box>
   )
 
@@ -1098,7 +1142,7 @@ async function drawExplorer($: EngineInterface, e: RenderInput<'Pane'>, width: n
         })}
       </Box>
     )
-  } else if (showTree) {
+  } else if (showTree && viewerEnabled) {
     const tree = await treeRows($, root, expanded, rev)
     const treeView = Math.max(1, mainRows - 1)
     const treeOffset = clamp(await read($, treeOffsetAtom), 0, tree.rows.length - treeView)
@@ -1404,7 +1448,7 @@ const requestStatus = (r: RequestItem) => {
 // ════════════════ 답변 속 경로·URL 누르기 ════════════════
 // 허더 같은 다중화기가 마우스를 잡으면 터미널의 Cmd+클릭이 안 먹는다.
 // 답변의 파일 경로를 file: 링크로 바꿔 그리고, 링크를 누르면 mod가 연다. 경로마다 링크가 둘이다:
-// 경로를 누르면 실행(파일은 기본 앱, 폴더는 Finder — 허더 밖에서는 IDE 창, /ide links로 바꾼다),
+// 경로를 누르면 실행(파일은 기본 앱, 폴더는 Finder — 허더 밖에서는 IDE 창, /ide-mod links로 바꾼다),
 // 바로 뒤 📂를 누르면 Finder에서 그 파일을 골라 보여 준다(폴더면 그 폴더). 웹 주소는 기본 브라우저.
 
 /** 경로로 보이는 글자: 절대 경로(/Users…), 홈(~/…), 또는 /가 들고 확장자로 끝나는 상대 경로. 끝의 :줄(:열)은 허용 */
@@ -1507,6 +1551,7 @@ const isLinkOpen = (v: unknown): v is LinkOpen => v === 'auto' || v === 'app' ||
 async function linkOpenOf($: EngineInterface): Promise<{ saved: LinkOpen; actual: 'app' | 'ide' }> {
   const raw = await $.store.get(LINK_OPEN_KEY).catch(() => undefined)
   const saved = isLinkOpen(raw) ? raw : 'auto'
+  if (!viewerEnabled) return { saved, actual: 'app' }
   if (saved !== 'auto') return { saved, actual: saved }
   const pane = (await $.env.get('HERDR_PANE_ID').catch(() => undefined)) ?? ''
   return { saved, actual: pane !== '' ? 'app' : 'ide' }
@@ -1656,7 +1701,7 @@ export function handoffNote(info: SessionInfo, requests: RequestItem[], status: 
   if (recent.length > 0) {
     lines.push('', `사용자가 보낸 요청 ${prompts.length}개${prompts.length > recent.length ? ` 중 최근 ${recent.length}개` : ''} (오래된 것부터):`)
     for (const [i, r] of recent.entries()) {
-      const [first, ...rest] = r.text.trim().split('\n')
+      const [first = '', ...rest] = r.text.trim().split('\n')
       lines.push(`${prompts.length - recent.length + i + 1}. [${dayClock(r.at)}${r.status === 'running' ? ' · 진행 중' : r.status === 'stopped' ? ' · 중단' : ''}] ${oneLine(first, 400)}`)
       const more = rest.join(' ').trim()
       if (more !== '') lines.push(`   ${oneLine(more, 400)}`)
@@ -1675,7 +1720,7 @@ export function parsePeers(listing: string): { self: string; peers: PeerRow[] } 
   const peers: PeerRow[] = []
   for (const line of listing.split('\n')) {
     const m = line.match(/^\s+(.+?) \[([0-9a-f]{4,})\]\s+·\s+(.*)$/)
-    if (m === null) continue
+    if (!m?.[1] || !m[2] || m[3] === undefined) continue
     const parts = m[3].split('·').map(x => x.trim()).filter(Boolean)
     peers.push({ name: m[1], ref: m[2], status: parts[1] ?? parts[0] ?? '', detail: parts.slice(2).join(' · ') })
   }
@@ -1698,7 +1743,7 @@ let isHandoffCopied = false
 
 /** 탐색기를 핸드오프 화면으로 바꾼다: 대화 기록 주소만 크게 보이고, 누른 그 자리에서 주소를 복사한다 */
 async function openHandoff($: EngineInterface, surface?: RenderInput<'Pane'>['surface']) {
-  await update($, leftModeAtom, m => (m === 'handoff' ? 'files' : 'handoff'))
+  await update($, leftModeAtom, m => (m === 'handoff' ? (viewerEnabled ? 'files' : 'requests') : 'handoff'))
   await update($, treeHiddenAtom, () => false)
   if ((await read($, leftModeAtom)) !== 'handoff') return
   await update($, handoffDetailAtom, () => false)
@@ -1981,7 +2026,8 @@ export async function loadPastRequests($: EngineInterface) {
     const other = key.slice(STORE_PREFIX.length)
     const isHere = saved?.root !== undefined ? saved.root === root : await $.fs.exists(`${projectDir}/${other}.jsonl`).catch(() => false)
     const items = isHere ? cleanSaved(saved) : []
-    if (items.length > 0) sessions.push({ id: other, at: saved?.updatedAt ?? items[items.length - 1].at, items })
+    const last = items.at(-1)
+    if (last) sessions.push({ id: other, at: saved?.updatedAt ?? last.at, items })
   }
   const recent = sessions.sort((a, b) => b.at - a.at).slice(0, PAST_SESSIONS).reverse()
   const agy = await agyPrompts($, root).catch(() => [] as RequestItem[])
@@ -2189,15 +2235,20 @@ const hwpOffsetKey = (path: string, page: number) => `${path}#${page}`
  * 끝까지 돌리고, 끝나면 다시 그리게 한다.
  */
 function loadHwp($: EngineInterface, key: string, args: string[], into: Map<string, Record<string, unknown>>) {
-  if (hwpLoading.has(key) || into.has(key)) return
+  if (!viewerEnabled || hwpLoading.has(key) || into.has(key)) return
+  const generation = viewerGeneration
   hwpLoading.add(key)
   $.clock.after(1, () =>
     void (async () => {
       try {
-        into.set(key, await runRhwp($, args))
+        if (!viewerEnabled || generation !== viewerGeneration) return
+        const rendered = await runRhwp($, args)
+        if (viewerEnabled && generation === viewerGeneration) into.set(key, rendered)
       } finally {
-        hwpLoading.delete(key)
-        await update($, revAtom, n => n + 1)
+        if (generation === viewerGeneration) {
+          hwpLoading.delete(key)
+          await update($, revAtom, n => n + 1)
+        }
       }
     })().catch(() => undefined),
   )
@@ -2540,11 +2591,11 @@ const mix = (a: number, b: number, t: number) => {
   return (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 /** 쓴 비율 게이지는 칸 위치마다 초록→노랑→빨강, 좋은 값(캐시 적중) 게이지는 값에 따라 한 색 */
-const RAMP = [0x5fd787, 0xd7d75f, 0xffaf5f, 0xff5f5f]
+const RAMP = [0x5fd787, 0xd7d75f, 0xffaf5f, 0xff5f5f] as const
 const rampAt = (t: number) => {
   const x = clamp(t, 0, 1) * (RAMP.length - 1)
   const i = Math.min(Math.floor(x), RAMP.length - 2)
-  return mix(RAMP[i], RAMP[i + 1], x - i)
+  return mix(RAMP[i]!, RAMP[i + 1]!, x - i)
 }
 export type GaugeKind = 'use' | 'good'
 const goodColor = (pct: number) => (pct >= 80 ? RAMP[0] : pct >= 50 ? RAMP[1] : RAMP[3])
@@ -2607,11 +2658,12 @@ export function fitLine(groups: LineGroup[], width: number): boolean[][] {
     groups.reduce(
       (n, g, gi) =>
         n + (gi === 0 ? 0 : 2) + cols(g.name) + (g.tail === undefined ? 0 : 1 + cols(g.tail)) +
-        g.items.reduce((m, item, ii) => m + 1 + cols(item.label) + 1 + (keep[gi][ii] ? GAUGE_CELLS + 1 : 0) + cols(itemText(item)), 0),
+        g.items.reduce((m, item, ii) => m + 1 + cols(item.label) + 1 + (keep[gi]?.[ii] ? GAUGE_CELLS + 1 : 0) + cols(itemText(item)), 0),
       0,
     )
   for (let gi = groups.length - 1; gi >= 1 && total() > width; gi--) {
-    for (let ii = groups[gi].items.length - 1; ii >= 0 && total() > width; ii--) keep[gi][ii] = false
+    const row = keep[gi]!
+    for (let ii = row.length - 1; ii >= 0 && total() > width; ii--) row[ii] = false
   }
   return keep
 }
@@ -2660,7 +2712,7 @@ function drawLimitLine($: EngineInterface, e: RenderInput<'AbovePrompt'>, width:
         ...g.items.map((item, ii) => (
           <Box key={`item:${gi}:${ii}`} flexDirection="row" columnGap={1} flexShrink={0}>
             <Text dimColor>{item.label}</Text>
-            {keep[gi][ii] && gauge(`gauge:${gi}:${ii}`, item)}
+            {keep[gi]?.[ii] && gauge(`gauge:${gi}:${ii}`, item)}
             <Text bold color={pctColor(item)}>{itemText(item)}</Text>
           </Box>
         )),
@@ -2774,6 +2826,90 @@ async function keepMinutes($: EngineInterface) {
   return typeof saved === 'number' && saved >= 0 ? saved : KEEP_DEFAULT_MIN
 }
 
+// ── 캐시 유지를 밖에서 다루기 (허더 캔버스) ──
+// 캔버스는 control.json만 쓰고, 세션은 저마다 state/<세션 ID>.json에 지금 값을 적는다. 플러그인 저장소는 밖에서 고치지 않는다.
+export type CacheSource = 'session' | 'all' | 'default'
+export type CacheControl = { all?: unknown; sessions?: unknown }
+export type CacheSetting = { on: boolean; source: CacheSource; minutes: number }
+
+/** 조종 파일을 읽는다. 깨졌거나 모르는 판이면 없는 것으로 본다 */
+export function parseCacheControl(text: string): CacheControl | undefined {
+  try {
+    const v = JSON.parse(text) as { v?: unknown } & CacheControl
+    return v !== null && typeof v === 'object' && v.v === 1 ? v : undefined
+  } catch { return undefined }
+}
+
+/** 그 세션 값 → 전부 → /cache keep 값. 「on」인데 저장된 값이 0이면 기본 시간을 쓴다 */
+export function cacheSettingOf(control: CacheControl | undefined, sessionId: string, saved: number): CacheSetting {
+  const sessions = control?.sessions
+  const own = sessions !== null && typeof sessions === 'object' && Object.hasOwn(sessions, sessionId) ? (sessions as Record<string, unknown>)[sessionId] : undefined
+  const isSet = (x: unknown): x is 'on' | 'off' => x === 'on' || x === 'off'
+  const [value, source]: ['on' | 'off' | undefined, CacheSource] = isSet(own) ? [own, 'session'] : isSet(control?.all) ? [control.all, 'all'] : [undefined, 'default']
+  const minutes = value === 'off' ? 0 : value === 'on' && saved <= 0 ? KEEP_DEFAULT_MIN : saved
+  return { on: minutes > 0, source, minutes }
+}
+
+/** 조종·상태 파일 자리. IDE_MOD_CACHE_DIR은 시험용이다 */
+async function cacheDir($: EngineInterface) {
+  const own = await $.env.get('IDE_MOD_CACHE_DIR').catch(() => undefined)
+  if (own) return trimSeps(own)
+  const home = trimSeps((await homeDir($)) ?? '')
+  return home === '' ? undefined : `${home}/.claude/ide-mod/cache`
+}
+
+async function cacheSetting($: EngineInterface): Promise<CacheSetting> {
+  const dir = await cacheDir($)
+  const text = dir === undefined ? '' : await $.fs.read(`${dir}/control.json`).catch(() => '')
+  return cacheSettingOf(parseCacheControl(text), await $.session.id().catch(() => ''), await keepMinutes($))
+}
+
+const SESSION_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+let cacheStateSent = ''
+
+/** 지금 값을 상태 파일에 적는다. 바뀌었거나 파일이 없을 때만 쓴다. 대화 내용·경로는 넣지 않는다 */
+async function reportCache($: EngineInterface) {
+  const dir = await cacheDir($)
+  const sessionId = await $.session.id()
+  if (dir === undefined || !SESSION_ID.test(sessionId)) return
+  const p = await read($, perfAtom)
+  const ttlMs = await cacheTtl($, p)
+  const set = await cacheSetting($)
+  const state = {
+    v: 1, agent: 'claude', sessionId, pane: await myPaneId($), canWarm: true, on: set.on, source: set.source, keepMinutes: set.minutes,
+    ttlMs, expiresAt: p.at === undefined ? null : Math.round(Math.max(p.at, p.keptAt ?? 0) + ttlMs), estimated: p.ttlMs === undefined,
+    tokens: p.contextTokens ?? null, pings: p.pings ?? 0,
+  }
+  const file = `${dir}/state/${sessionId}.json`
+  const text = JSON.stringify(state)
+  if (text === cacheStateSent && (await $.fs.exists(file).catch(() => true))) return
+  await $.fs.write(file, JSON.stringify({ ...state, at: await nowOf($) }))
+  cacheStateSent = text
+}
+
+/** Codex·agy 세션의 캐시 상태를 적고, 직접 켠 Codex만 데우는 프로그램을 뒤에서 돌린다 (bin/cache-tick.mjs).
+ *  세션마다 부르므로 다른 곳에서 막 돌았으면 프로세스를 띄우지 않는다. 윈도우는 콘솔 창이 뜰 수 있어 아직 부르지 않는다 */
+async function tickOthers($: EngineInterface) {
+  const root = $.plugin.root.replace(/\/\.claude-plugin\/?$/, '')
+  const dir = await cacheDir($)
+  if (dir === undefined || isWinPath(dir) || isWinPath(root)) return
+  const last = Number(/"at":(\d+)/.exec(await $.fs.read(`${dir}/tick.json`).catch(() => ''))?.[1] ?? 0)
+  if (Math.abs((await nowOf($)) - last) < 45_000) return
+  await $.process.run(['node', `${root}/bin/cache-tick.mjs`, '--detach'], { timeoutMs: 10_000 })
+}
+
+/** 30일 동안 바뀌지 않은 상태 파일을 지운다. 살아 있는 세션은 파일이 없으면 다시 쓴다 */
+async function tidyCacheStates($: EngineInterface) {
+  const dir = await cacheDir($)
+  if (dir === undefined) return
+  const now = await nowOf($)
+  const entries = await $.fs.list(`${dir}/state`).catch(() => [])
+  const old = entries.filter(f => f.kind === 'file' && f.name.endsWith('.json') && SESSION_ID.test(f.name.slice(0, -5)) && now - f.mtimeMs > 30 * 24 * HOUR).slice(0, 100).map(f => `${dir}/state/${f.name}`)
+  if (old.length === 0) return
+  const command = isWinPath(dir) ? ['cmd', '/c', 'del', '/q', ...old.map(f => f.replaceAll('/', '\\'))] : ['rm', '-f', '--', ...old]
+  await $.process.run(command, { timeoutMs: 5_000 })
+}
+
 /** 캐시 수명: 실제로 알아낸 값, 없으면 구독(사용 한도가 보이면)은 1시간, 아니면 5분 */
 async function cacheTtl($: EngineInterface, p: SessionPerf) {
   if (p.ttlMs !== undefined) return p.ttlMs
@@ -2792,6 +2928,9 @@ export function shouldKeepWarm(p: SessionPerf, ttlMs: number, keepMin: number, n
   return left > 0 && left <= margin
 }
 
+const CACHE_FROM: Record<CacheSource, string> = { session: '이 세션에만 정한 값(허더 캔버스)', all: '전부에 정한 값(허더 캔버스)', default: '기본값(/cache keep)' }
+const keepText = (m: number) => (m >= 60 && m % 60 === 0 ? `${m / 60}시간` : `${m}분`)
+
 async function keepCacheWarm($: EngineInterface) {
   const now = await $.clock.now().catch(() => Date.now())
   const p = await read($, perfAtom)
@@ -2800,15 +2939,18 @@ async function keepCacheWarm($: EngineInterface) {
   if (p.at !== undefined && p.minute !== minute) await update($, perfAtom, q => ({ ...q, minute }))
   if (isMainBusy || isKeeping) return
   const ttl = await cacheTtl($, p)
-  if (!shouldKeepWarm(p, ttl, await keepMinutes($), now)) return
+  if (!shouldKeepWarm(p, ttl, (await cacheSetting($)).minutes, now)) return
   isKeeping = true
   try {
+    // 그사이 껐거나 일을 시작했을 수 있다: 보내기 직전에 다시 읽는다
+    if (!(await cacheSetting($)).on || isMainBusy) return
     const r = await $.model.fork({ prompt: KEEP_PROMPT })
     if (!r.isAnswered && r.reason === 'nothing-to-fork') return
     if (!r.isAnswered && r.reason !== 'empty-reply') return
     // 캐시에서 읽었든(유지) 다시 썼든(이미 사라진 뒤) 이제부터 수명이 다시 시작된다
     const keptRead = 'usage' in r && r.usage !== undefined ? r.usage.cache_read_input_tokens : 0
     await update($, perfAtom, q => ({ ...q, keptAt: now, pings: (q.pings ?? 0) + 1, keptRead }))
+    await reportCache($).catch(() => undefined)
   } finally {
     isKeeping = false
   }
@@ -3298,6 +3440,16 @@ async function myPaneId($: EngineInterface) {
   return (await $.env.get('HERDR_PANE_ID').catch(() => undefined)) ?? ''
 }
 
+// The dock only needs a short label. No model, transcript scan or per-session poller.
+async function writeTaskTitle($: EngineInterface, text: string) {
+  const pane = await myPaneId($)
+  if (!pane || (await $.env.get('HERDR_MAP_TITLES')) === '0') return
+  const args = titleArgs('claude', pane, await $.session.id(), text)
+  if (!args) return
+  const bin = (await $.env.get('HERDR_BIN_PATH')) || 'herdr'
+  await $.process.run([bin, ...args], { timeoutMs: 1500 })
+}
+
 /** 허더가 받는 패인 이름(번호 등)을 정식 ID(w1:pX)로: 못 받으면 적힌 그대로 */
 async function canonicalPane($: EngineInterface, id: string) {
   if (/^w\d+:p/.test(id)) return id
@@ -3573,7 +3725,7 @@ async function sessionLengthNote($: EngineInterface): Promise<string | undefined
   const last = await read($, sessionLengthNotifiedAtom)
   if (!config.on || tokens < config.threshold || (last !== null && tokens >= last && tokens - last < 100_000)) return undefined
   await update($, sessionLengthNotifiedAtom, () => tokens)
-  return `[세션 길이 · ide-mod] 지금 이 세션 맥락은 약 ${sessionMan(tokens)}만 토큰이에요(기준 ${sessionMan(config.threshold)}만). 이 요청이 앞 작업과 주제가 다르거나 새로 큰 일이면, 답 첫머리에 새 세션에서 시작하자고 한 줄 제안하고 이어갈 파일 경로(지시서·결과 파일)를 적으세요. 같은 일의 짧은 후속이면 제안하지 않아도 돼요.${tokens >= config.threshold * 2 ? ' 맥락이 기준의 2배를 넘었어요. 이번에는 주제와 상관없이 새 세션을 제안하세요.' : ''}`
+  return `[세션 길이 · ide-mod] 지금 이 세션 맥락은 약 ${sessionMan(tokens)}만 토큰이에요(기준 ${sessionMan(config.threshold)}만). 이 요청이 앞 작업과 주제가 다르거나 새로 큰 일이면, 사용자에게 새 세션을 열라고 시키지 말고 직접 여세요: ① 지시서(TASK_*.md: 목표·지금 상태·결과 파일 경로·정할 것)를 쓰고 ② 「herdr tab create --workspace $HERDR_WORKSPACE_ID --cwd <작업 폴더> --label <짧은 이름> --no-focus」로 새 탭을 만들고 ③ 그 탭 패인에 「claude "<지시서 경로> 지시서를 읽고 진행해"」를 실행 스크립트(.sh)로 띄우고 ④ 「herdr pane get」으로 agent가 claude인지 확인한 뒤 ⑤ 답에는 새 탭 이름과 지시서 경로만 알리세요. 같은 일의 짧은 후속이면 지금 세션에서 계속해요.${tokens >= config.threshold * 2 ? ' 맥락이 기준의 2배를 넘었어요. 이번에는 주제와 상관없이 새 세션을 직접 여세요.' : ''}`
 }
 
 // ════════════════ 예상 소요시간 ════════════════
@@ -3756,7 +3908,7 @@ async function openPanes($: EngineInterface, isAll: boolean): Promise<string> {
 
 async function togglePanes($: EngineInterface) {
   const isPanes = (await read($, leftModeAtom)) === 'panes'
-  await update($, leftModeAtom, () => (isPanes ? 'files' : 'panes'))
+  await update($, leftModeAtom, () => (isPanes ? (viewerEnabled ? 'files' : 'requests') : 'panes'))
   if (!isPanes) await loadPanes($)
 }
 
@@ -3840,7 +3992,7 @@ async function drawPanes($: EngineInterface, e: RenderInput<'Pane'>, width: numb
         onPress={() => void closePickedPanes($)}
       />
       <Button key="panes-scope" plain hotkey="l" label={panes.isAll ? '이 탭만' : '모든 탭'} onPress={() => void loadPanes($, !panes.isAll)} />
-      <Button key="panes-back" plain hotkey="s" label="파일 트리" onPress={() => void togglePanes($)} />
+      <Button key="panes-back" plain hotkey="s" label={viewerEnabled ? '파일 트리' : '요청 기록'} onPress={() => void togglePanes($)} />
     </Box>
   )
   const counts = { working: 0, done: 0, idle: 0 }
@@ -3916,7 +4068,7 @@ async function drawPanes($: EngineInterface, e: RenderInput<'Pane'>, width: numb
 const autoOpenedAtom = atom({ plugin: 'ide-mod', key: 'autoOpened' } as const, false)
 const AUTO_OPEN_KEY = 'autoOpen'
 
-/** 설정(userConfig auto_open, 기본 꺼짐)보다 /ide auto on|off로 정한 값이 먼저다 */
+/** 설정(userConfig auto_open, 기본 꺼짐)보다 /ide-mod auto on|off로 정한 값이 먼저다 */
 async function isAutoOpenOn($: EngineInterface) {
   const saved = await $.store.get(AUTO_OPEN_KEY).catch(() => undefined)
   return typeof saved === 'boolean' ? saved : autoOpenDefault
@@ -3925,20 +4077,101 @@ async function isAutoOpenOn($: EngineInterface) {
 /** 세션마다 한 번만 연다: 터미널은 session.start에서, 데스크톱 앱처럼 시작 때 화면이 없으면 처음 그릴 때 */
 async function autoOpenIde($: EngineInterface) {
   isAutoOpenPending = false
+  if (!viewerEnabled) return
   if (await read($, autoOpenedAtom)) return
   if (!(await isAutoOpenOn($))) return
   // 다른 세션의 일꾼으로 도는 세션(비대화형·IDE_MOD_WORKER=1)은 켜져 있어도 열지 않는다
   if ((await quietWorker($).catch(() => undefined)) !== undefined) return
+  if (!viewerEnabled) return
   await update($, autoOpenedAtom, () => true)
   await $.ui.open({ id: PANE, title: 'IDE', rows: 36, columns: 150 }).catch(() => undefined)
+}
+
+// Drop references when the user turns the viewer off, including results from
+// asynchronous PDF/HWP rendering. Requests, handoff and pane management survive.
+async function setViewer($: EngineInterface, enabled: boolean) {
+  if (enabled === viewerEnabled) return
+  viewerEnabled = enabled
+  viewerGeneration++
+  isAutoOpenPending = false
+  if (!enabled) {
+    if (await read($, leftModeAtom) === 'files') await $.ui.close({ id: PANE }).catch(() => undefined)
+    sysTimer?.cancel()
+    sysTimer = undefined
+    isSysRequested = false
+    lastDrawnAt = 0
+    treeCache = undefined
+    treeEpoch++
+    fileCache.clear()
+    pngCache.clear()
+    hwpLoading.clear()
+    hwpTextCache.clear()
+    hwpPageCache.clear()
+    hwpGridCache.clear()
+    Object.assign(hwpNow, { path: '', page: 0, pages: 0 })
+    lastTreePress = { path: '', at: 0 }
+    scrollLog.length = pressLog.length = 0
+    layout.active = ''
+    await update($, activeAtom, () => '')
+    await update($, rootAtom, () => '')
+    await update($, tabsAtom, () => [])
+    await update($, pickedDirAtom, () => '')
+    await update($, touchedAtom, () => [])
+    await update($, expandedAtom, () => [])
+    await update($, offsetsAtom, () => ({}))
+    await update($, hwpPagesAtom, () => ({}))
+    await update($, treeOffsetAtom, () => 0)
+    await update($, treeHiddenAtom, () => false)
+  }
+  await update($, revAtom, n => n + 1)
+}
+
+async function runIde($: EngineInterface, e: CommandRunInput) {
+  const arg = (e.args ?? '').trim()
+  if (/^viewer(?:\s|$)/.test(arg)) {
+    if (arg === 'viewer on' || arg === 'viewer off') await setViewer($, arg === 'viewer on')
+    else if (arg !== 'viewer') return { text: '사용법  /ide-mod viewer [on|off]' }
+    return { text: viewerEnabled ? '이 세션의 파일 뷰어를 켰어요. /ide-mod 또는 /open 경로로 여세요.' : VIEWER_OFF }
+  }
+  if (arg === 'requests') {
+    await update($, leftModeAtom, () => 'requests')
+    await update($, treeHiddenAtom, () => false)
+    await $.ui.open({ id: PANE, title: 'IDE', focus: true, rows: 36, columns: 150 })
+    return { text: '요청 기록을 열었어요.' }
+  }
+  const auto = (e.args ?? '').trim().match(/^auto(?:\s+(on|off))?$/)
+  if (auto !== null) {
+    if (auto[1] !== undefined) await $.store.set(AUTO_OPEN_KEY, auto[1] === 'on')
+    const isOn = await isAutoOpenOn($)
+    return { text: `세션을 시작할 때 IDE 창 자동 열기: ${isOn ? '켜짐' : '꺼짐'} (/ide-mod auto ${isOn ? 'off' : 'on'}로 바꾸기)${isOn && !viewerEnabled ? ' · 파일 뷰어가 꺼져 있으면 열지 않아요.' : ''}` }
+  }
+  const links = (e.args ?? '').trim().match(/^links(?:\s+(\S+))?$/)
+  if (links !== null) {
+    if (links[1] !== undefined && !isLinkOpen(links[1])) return { text: '쓰는 법: /ide-mod links auto | app | ide' }
+    if (links[1] !== undefined) await $.store.set(LINK_OPEN_KEY, links[1])
+    const { saved, actual } = await linkOpenOf($)
+    const where = actual === 'app' ? '기본 앱(폴더는 Finder)' : 'IDE 창'
+    return { text: `답변 속 경로를 누르면: ${where}에서 열어요 (설정 ${saved}${!viewerEnabled ? ' · 파일 뷰어 꺼짐' : saved === 'auto' ? ' · 허더 안이면 앱, 밖이면 IDE 창' : ''}). 바로 뒤 📂는 늘 Finder에서 보여 줘요. /ide-mod links auto|app|ide` }
+  }
+  const addr = (e.args ?? '').trim().match(/^addr(?:\s+(on|off))?$/)
+  if (addr !== null) {
+    if (addr[1] !== undefined) {
+      await update($, handoffLineAtom, () => addr[1] === 'on')
+      await $.store.set(HANDOFF_LINE_KEY, addr[1] === 'on')
+    }
+    const isOn = await read($, handoffLineAtom)
+    return { text: `입력창 위 띠의 핸드오프 줄(대화 기록 주소 + 복사): ${isOn ? '켜짐' : '꺼짐'} (/ide-mod addr ${isOn ? 'off' : 'on'}로 바꾸기)` }
+  }
+  return { text: await openIde($, e.args ?? '') }
 }
 
 // ════════════════ 연결 ════════════════
 export const register: Register = (on, options) => {
   autoOpenDefault = options?.auto_open === true
+  viewerEnabled = options?.file_viewer === true
   on('session.start', async ($, e, next) => {
     // 이름이 다른 플러그인과 겹쳐 하나가 거절돼도 나머지는 등록되게 따로 부른다
-    await $.command.register({ name: 'ide', description: 'IDE 창: 파일 트리 + 탭 에디터 (auto on|off 자동으로 열기 · links auto|app|ide 답변 속 경로 열 곳 · addr on|off 띠의 핸드오프 줄)', argumentHint: '[경로|auto on|off|links auto|app|ide|addr on|off]' }).catch(() => undefined)
+    await $.command.register({ name: 'ide-mod', description: '파일 뷰어(기본 꺼짐) · 요청 기록 · 자동 열기 · 경로 링크 · 핸드오프 줄', argumentHint: '[viewer on|off|requests|경로|auto on|off|links auto|app|ide|addr on|off]' }).catch(() => undefined)
     if (e.isInteractive) startTimers($)
     isHeadless = !e.isInteractive && e.surface === null
     await $.command.register({ name: 'open', description: 'IDE 창에서 폴더나 파일을 엽니다', argumentHint: '[경로]' }).catch(() => undefined)
@@ -3957,37 +4190,15 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: 'panes', description: '허더 탭의 세션(패인)을 한 번에 보고, 끝난 것을 골라 닫습니다 (all: 모든 탭 · tree: 작업반장 → 워커 트리, tree on|off: 띠의 내 워커 트리)', argumentHint: '[all|tree [on|off]]' }).catch(() => undefined)
     await $.command.register({ name: 'estimate', description: '예상 소요시간: 요청마다 에이전트가 첫 줄에 "⏱ 예상 N분"을 적게 합니다 (기본 켜짐)', argumentHint: '[on|off]' }).catch(() => undefined)
     const started = await next(e)
-    if (e.isInteractive) await autoOpenIde($).catch(() => undefined)
-    else isAutoOpenPending = true
+    if (e.isInteractive && viewerEnabled) await autoOpenIde($).catch(() => undefined)
+    else isAutoOpenPending = viewerEnabled
     return started
   })
 
-  on('command.run', { command: 'ide' }, async ($, e) => {
-    const auto = (e.args ?? '').trim().match(/^auto(?:\s+(on|off))?$/)
-    if (auto !== null) {
-      if (auto[1] !== undefined) await $.store.set(AUTO_OPEN_KEY, auto[1] === 'on')
-      const isOn = await isAutoOpenOn($)
-      return { text: `세션을 시작할 때 IDE 창 자동 열기: ${isOn ? '켜짐' : '꺼짐'} (/ide auto ${isOn ? 'off' : 'on'}로 바꾸기)` }
-    }
-    const links = (e.args ?? '').trim().match(/^links(?:\s+(\S+))?$/)
-    if (links !== null) {
-      if (links[1] !== undefined && !isLinkOpen(links[1])) return { text: '쓰는 법: /ide links auto | app | ide' }
-      if (links[1] !== undefined) await $.store.set(LINK_OPEN_KEY, links[1])
-      const { saved, actual } = await linkOpenOf($)
-      const where = actual === 'app' ? '기본 앱(폴더는 Finder)' : 'IDE 창'
-      return { text: `답변 속 경로를 누르면: ${where}에서 열어요 (설정 ${saved}${saved === 'auto' ? ' · 허더 안이면 앱, 밖이면 IDE 창' : ''}). 바로 뒤 📂는 늘 Finder에서 보여 줘요. /ide links auto|app|ide` }
-    }
-    const addr = (e.args ?? '').trim().match(/^addr(?:\s+(on|off))?$/)
-    if (addr !== null) {
-      if (addr[1] !== undefined) {
-        await update($, handoffLineAtom, () => addr[1] === 'on')
-        await $.store.set(HANDOFF_LINE_KEY, addr[1] === 'on')
-      }
-      const isOn = await read($, handoffLineAtom)
-      return { text: `입력창 위 띠의 핸드오프 줄(대화 기록 주소 + 복사): ${isOn ? '켜짐' : '꺼짐'} (/ide addr ${isOn ? 'off' : 'on'}로 바꾸기)` }
-    }
-    return { text: await openIde($, e.args ?? '') }
-  })
+  // /ide is reserved in recent Claude Code builds. Keep the old run hook for
+  // clients that already route it, but register a unique command for discovery.
+  on('command.run', { command: 'ide-mod' }, runIde)
+  on('command.run', { command: 'ide' }, runIde)
   on('command.run', { command: 'open' }, async ($, e) => ({ text: await openIde($, e.args ?? '.') }))
   on('command.run', { command: 'panes' }, async ($, e) => {
     const arg = (e.args ?? '').trim()
@@ -4026,7 +4237,7 @@ export const register: Register = (on, options) => {
       isHandoffCopied = false
       if (arg === 'note') {
         await loadPeers($).catch(() => undefined)
-        return { text: `${text}\n\n(/ide 창의 핸드오프 화면에서 보낼 세션을 고르거나 c로 복사하세요. /handoff <세션 이름> [메모]로 바로 보낼 수도 있어요. 다른 PC의 사람에게는 /handoff share [메모].)` }
+        return { text: `${text}\n\n(/ide-mod 창의 핸드오프 화면에서 보낼 세션을 고르거나 c로 복사하세요. /handoff <세션 이름> [메모]로 바로 보낼 수도 있어요. 다른 PC의 사람에게는 /handoff share [메모].)` }
       }
       // 인자가 없으면 주소부터: 다른 세션에 붙여 넣을 대화 기록 주소 한 줄
       return { text: `${info.transcript ?? `대화 기록 파일을 아직 못 찾았어요 (세션 ID ${info.id})`}\n\n(이 세션 대화 기록 주소예요. 핸드오프 글 전체는 /handoff note, 다른 세션에 바로 보내기는 /handoff <세션 이름> [메모], 다른 PC의 사람에게는 /handoff share [메모].)` }
@@ -4070,23 +4281,27 @@ export const register: Register = (on, options) => {
       if (!r.isAnswered && r.reason === 'nothing-to-fork') return { text: '아직 응답이 없어서 살릴 캐시가 없어요.' }
       const u = 'usage' in r ? r.usage : undefined
       if (u !== undefined) await update($, perfAtom, q => ({ ...q, keptAt: now, keptRead: u.cache_read_input_tokens }))
+      await reportCache($).catch(() => undefined)
       return { text: u === undefined ? `유지 요청 실패: ${'reason' in r ? r.reason : ''}` : `캐시에서 ${shortTokens(u.cache_read_input_tokens)} 토큰을 읽었고 ${shortTokens(u.cache_creation_input_tokens)} 토큰을 새로 썼어요. 수명이 지금부터 다시 시작돼요.` }
     }
     const set = /^keep\s+(off|0|(\d+)\s*(h|m|시간|분)?)$/i.exec(arg)
-    if (set) {
+    if (set?.[1]) {
       const minutes = set[1].toLowerCase() === 'off' || set[1] === '0' ? 0 : Number(set[2]) * (/^(h|시간)$/i.test(set[3] ?? 'm') ? 60 : 1)
       await $.store.set(KEEP_KEY, minutes)
-      return { text: minutes === 0 ? '캐시 유지를 껐어요.' : `쉬기 시작한 뒤 ${minutes >= 60 && minutes % 60 === 0 ? `${minutes / 60}시간` : `${minutes}분`}까지 캐시를 살려 둬요.` }
+      await reportCache($).catch(() => undefined)
+      const now = await cacheSetting($)
+      const note = now.source === 'default' || now.on === minutes > 0 ? '' : ` 다만 ${CACHE_FROM[now.source]}이 앞서서 이 세션은 지금 ${now.on ? '켜져' : '꺼져'} 있어요.`
+      return { text: `${minutes === 0 ? '캐시 유지를 껐어요.' : `쉬기 시작한 뒤 ${keepText(minutes)}까지 캐시를 살려 둬요.`}${note}` }
     }
     const p = await read($, perfAtom)
     const ttl = await cacheTtl($, p)
     const now = await $.clock.now().catch(() => Date.now())
     const left = cacheLeftMs(p, ttl, now)
-    const keep = await keepMinutes($)
+    const keep = await cacheSetting($)
     const lines = [
       `캐시 수명: ${ttl >= HOUR ? '1시간' : '5분'}${p.ttlMs === undefined ? ' (추정)' : ' (실제 응답으로 확인)'}`,
       left === undefined ? '아직 응답이 없어요.' : left > 0 ? `남은 시간: ${Math.ceil(left / 60_000)}분` : '캐시가 이미 사라졌어요. 다음 요청이 대화를 다시 캐시에 써요.',
-      `캐시 유지: ${keep === 0 ? '꺼짐' : `켜짐 · 쉬기 시작한 뒤 ${keep >= 60 && keep % 60 === 0 ? `${keep / 60}시간` : `${keep}분`}까지`}${(p.contextTokens ?? 0) < KEEP_MIN_TOKENS ? ` (대화가 ${shortTokens(KEEP_MIN_TOKENS)} 토큰 밑이라 지금은 유지하지 않아요)` : ''}`,
+      `캐시 유지: ${keep.on ? `켜짐 · 쉬기 시작한 뒤 ${keepText(keep.minutes)}까지` : '꺼짐'} · ${CACHE_FROM[keep.source]}${(p.contextTokens ?? 0) < KEEP_MIN_TOKENS ? ` (대화가 ${shortTokens(KEEP_MIN_TOKENS)} 토큰 밑이라 지금은 유지하지 않아요)` : ''}`,
       `이번 휴식에 보낸 유지 요청: ${p.pings ?? 0}번${p.keptRead !== undefined && (p.pings ?? 0) > 0 ? ` · 마지막에 캐시에서 ${shortTokens(p.keptRead)} 토큰 읽음` : ''}`,
       '유지 요청 한 번은 대화 전체를 캐시에서 한 번 읽는 값(입력 단가의 약 10%)과 짧은 답 몇 토큰이 들어요.',
       '사용법: /cache now (지금 한 번 살리기) · /cache keep 2h | 90m | off',
@@ -4173,7 +4388,10 @@ export const register: Register = (on, options) => {
       if (e.origin.kind === 'task-notification') await noteBgEnd($, endedTaskIds(e.text))
       const text = personText(e.text)
       const isRequest = REQUEST_ORIGINS.includes(e.origin.kind) && text !== '' && !isMachineText(text) && !/^\/[\w:.-]+$/.test(text)
-      if (isRequest) await addRequest($, text, e.turnId)
+      if (isRequest) {
+        await writeTaskTitle($, text).catch(() => undefined)
+        await addRequest($, text, e.turnId)
+      }
       // 쉬는 중에 보낸 새 요청에만 예상 소요시간 안내를 붙인다 (일하는 중에 끼워 넣은 말은 같은 요청이다)
       if (isRequest && e.turnId === undefined) {
         const context = [...(e.context ?? [])]
@@ -4233,7 +4451,7 @@ export const register: Register = (on, options) => {
     await setCaption($, `${role === undefined ? '' : `[${role}] `}${captionFor(tool, input)}`).catch(() => undefined)
     const ran = await next(e)
     const outcome = ran as { deny?: string; isError?: true }
-    await noteEdit($, tool, input, outcome).catch(() => undefined)
+    if (viewerEnabled) await noteEdit($, tool, input, outcome).catch(() => undefined)
     await noteTasks($, e.agentId, tool, input, ran).catch(() => undefined)
     if (e.agentId === undefined) {
       const bgId = backgroundTaskId(tool, input, ran)
@@ -4347,7 +4565,12 @@ export const register: Register = (on, options) => {
     const width = Math.max(10, e.props.bodyColumns)
     const bodyRows = Math.max(4, e.props.scroll.bodyRows)
     Object.assign(layout, { engineOffset: e.props.scroll.offset, surface: e.surface, placement: e.props.placement })
-    const isPanes = (await read($, leftModeAtom)) === 'panes'
+    const paneMode = await read($, leftModeAtom)
+    if (!viewerEnabled && paneMode === 'files') {
+      await read($, revAtom)
+      return <Text dimColor>{VIEWER_OFF}  /ide-mod requests로 요청 기록을 열 수 있어요.</Text>
+    }
+    const isPanes = paneMode === 'panes'
     const board = await drawBoard($, e, !isPanes)
     // 허더 세션 화면: 탐색기 대신 패인 목록
     if (isPanes) {

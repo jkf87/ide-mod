@@ -44,3 +44,14 @@ IDE_MOD_WORKERS_DIR="$PWD/.test-workers" agy --settings "$PWD/.agents/settings.j
 ```
 
 훅과 상태줄이 받는 필드는 Google 문서에서 확인할 수 있어요. [훅 입력](https://antigravity.google/docs/hooks) · [상태줄 입력](https://antigravity.google/docs/cli/statusline/)
+
+## 캐시는 상태만 보여요
+
+agy 대화는 캐시를 데우지 않아요. 대화를 복사해(ACP `session/fork`) 보내 봤더니 원본의 캐시가 살아 있어도 0토큰을 읽었어요(agy 1.6.7, `gemini-4-neon-high`, 2번 가운데 2번). 시스템 프롬프트 앞쪽에 적히는 대화 번호가 복사하면 바뀌어서 그런 것으로 보여요(기록으로 본 추정). `bin/cache-tick.mjs`는 모델 이름, 대화 토큰 수, 캐시가 사라질 추정 시각만 적어요. 시간은 마지막 응답의 모델로 정해요.
+
+| 모델 | 추정 시간 | 잰 값 (쉰 뒤에도 캐시가 남은 건 / 전체) |
+|---|---|---|
+| `gemini-4-neon*` | 20분 | 6~10분 31/32, 10~20분 20/22, 20~40분 6/14 (agy 저장소 이슈 2712) |
+| `gemini-helium*` | 5분 | 4~6분 3/10, 6분 넘음 0/47 (이슈 2712) |
+| `claude-*` | 5분 | 5분 안 40/40, 5~30분 0/15 (이슈 1678 댓글) |
+| 그 밖 | 모름 | 잰 값이 없어요 |

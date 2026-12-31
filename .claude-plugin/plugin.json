@@ -1,6 +1,6 @@
 {
   "name": "ide-mod",
-  "version": "0.29.0",
+  "version": "0.32.0",
   "description": "Claude Code 안의 IDE 창: 파일 트리·탭 에디터 + HWP·HWPX·PDF 뷰어(rhwp·pdf.js) + 요청 기록 + 허더 세션 한눈에 보고 닫기, 작업반장 → 워커 트리(Codex·agy 포함), 세션 이름·답 요약 읽기 알림, 강의 자막과 한국어 문체 게이트",
   "author": {
     "name": "jkf87"
@@ -9,10 +9,16 @@
   "repository": "https://github.com/jkf87/ide-mod",
   "types": "./types/index.d.ts",
   "userConfig": {
+    "file_viewer": {
+      "type": "boolean",
+      "title": "세션별 파일 뷰어 사용",
+      "description": "파일 트리, 편집 표시와 문서 미리보기를 사용합니다. 기본값은 꺼짐입니다. 현재 세션만 바꾸려면 /ide-mod viewer on 또는 /ide-mod viewer off를 입력하세요.",
+      "default": false
+    },
     "auto_open": {
       "type": "boolean",
       "title": "세션을 시작하면 IDE 창 열기",
-      "description": "기본은 꺼져 있어요(워커로 도는 세션까지 창이 뜨지 않게). 켜 두면 새 세션마다 /ide 창을 저절로 열어요. /ide auto on|off로도 바꿀 수 있어요",
+      "description": "파일 뷰어를 사용하고 이 설정도 켠 경우에만 새 대화형 세션에서 IDE 창을 엽니다. /ide-mod auto on|off로도 바꿀 수 있어요.",
       "default": false
     }
   }

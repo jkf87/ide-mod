@@ -1,0 +1,6 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "ide-mod-session-title",
+  "version": "1.0.0",
+  "description": "Herdr에서 입력한 요청을 세 단어 이내로 표시합니다."
+}

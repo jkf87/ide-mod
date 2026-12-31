@@ -1,3 +1,4 @@
+import { recordTitle } from '../session-title/write.mjs'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -101,6 +102,7 @@ async function handle(e) {
   }
   const marker = markerFile(e.session_id, e.turn_id)
   if (name === 'UserPromptSubmit') {
+    recordTitle('codex', e.session_id, e.prompt)
     if (/^\s*\$(?:[\w.-]+:)?ide-mod-workers\s*$/u.test(e.prompt)) {
       const tree = worker('tree', '--mine')
       if (tree) console.log(JSON.stringify({ hookSpecificOutput: {

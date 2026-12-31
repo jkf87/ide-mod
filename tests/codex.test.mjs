@@ -21,10 +21,11 @@ function fixture(t) {
 const [,,cmd, sub, id] = process.argv
 if (process.env.SOCKET_DENIED) { console.error('Operation not permitted'); process.exit(1) }
 const panes = ['w9:p1','w9:p2'].map(p => ({pane_id:p,agent:'codex',agent_session:{agent:'codex',value:process.env.PANE_SESSION}}))
+if (sub === 'report-metadata') require('node:fs').writeFileSync(process.env.TITLE_CAPTURE, JSON.stringify(process.argv.slice(2)))
 if (sub === 'get') console.log(JSON.stringify({result:{pane:panes.find(p=>p.pane_id===id)}}))
 if (sub === 'list') console.log(JSON.stringify({result:{panes}}))
 `, { mode: 0o700 })
-  const env = { ...process.env, CODEX_HOME: home, IDE_MOD_WORKERS_DIR: join(dir, 'workers'),
+  const env = { ...process.env, TITLE_CAPTURE: join(dir, 'title.json'), CODEX_HOME: home, IDE_MOD_WORKERS_DIR: join(dir, 'workers'),
     HERDR_BIN_PATH: shim, HERDR_PANE_ID: 'w9:p2', CODEX_THREAD_ID: session, CODEX_SESSION_ID: session, PANE_SESSION: session }
   const run = (file, args = [], extra = {}, input = '') => spawnSync(process.execPath, [join(root, file), ...args],
     { encoding: 'utf8', env: { ...env, ...extra }, input })
@@ -206,4 +207,19 @@ test('a delayed stop cannot finish a later worker on the same pane', t => {
   assert.equal(json(f.rec).state, 'busy')
   f.hook('Stop', { turn_id: next, last_assistant_message: 'second' })
   assert.equal(json(f.rec).gist, 'second')
+})
+
+test('title belongs to this exact pane, never to a nested or different session', t => {
+  const f = fixture(t)
+  const file = join(f.dir, 'title.json')
+  f.hook('UserPromptSubmit', { agent_id: 'child', prompt: '다른 문서 작성해줘' })
+  assert.equal(existsSync(file), false)
+  f.hook('UserPromptSubmit', { prompt: '영상 자막을 편집해줘' })
+  const rec = json(file)
+  assert.deepEqual(rec.slice(0,3), ['pane', 'report-metadata', 'w9:p2'])
+  assert.ok(rec.includes('ide_task=영상 자막 편집'))
+  assert.ok(rec.includes('ide_session=' + session.slice(-12)))
+  assert.ok(rec.includes('ide_agent=codex'))
+  f.hook('UserPromptSubmit', { session_id: next, prompt: '다른 문서 작성해줘' })
+  assert.deepEqual(json(file), rec)
 })
